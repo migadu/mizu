@@ -1141,11 +1141,10 @@ func (s *Session) Mail(ctx context.Context, from string, opts *smtp.MailOptions)
 		}
 	}
 
-	// SMTPUTF8 is not supported (see ErrNonASCIIAddress): refuse the address
-	// now rather than accept a message nothing downstream can deliver.
+	// The parser accepts raw UTF-8, but downstream delivery requires ASCII.
 	if !isASCII(from) {
 		s.Logger.Warn("Rejecting MAIL FROM - non-ASCII address", "from", from)
-		return ErrNonASCIIAddress
+		return ErrNonASCIISender
 	}
 
 	// Update and check TLS state (skip in local mode)
