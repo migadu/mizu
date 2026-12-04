@@ -25,17 +25,18 @@
 //
 //  1. Each node maintains a membership list of all peers
 //  2. Nodes periodically exchange membership information
-//  3. State updates propagate through the cluster via gossip
+//  3. Application state updates are sent to each current peer over TCP
 //  4. Failed nodes are detected and removed from the cluster
 //
 // The protocol is eventually consistent and scales to hundreds of nodes.
 //
 // # Message Types
 //
-// The package defines several message types for gossip:
+// The package defines several application message types:
 //
 //	MessageTypeConnectionState: Share connection counts per IP
 //	MessageTypeRateLimit: Share rate limit counters
+//	MessageTypeAuthRateLimit: Share authentication rate limit events
 //
 // Messages are broadcast to all peers and merged using vector clocks
 // to handle concurrent updates correctly.

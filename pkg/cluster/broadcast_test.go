@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -11,13 +12,23 @@ import (
 func TestBroadcastReachesEveryPeer(t *testing.T) {
 	newNode := func(name string, peers []string) *Cluster {
 		t.Helper()
-		listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP("127.0.0.1")})
-		if err != nil {
-			t.Fatal(err)
+		var c *Cluster
+		var err error
+		for attempt := 0; attempt < 10; attempt++ {
+			listener, listenErr := net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP("127.0.0.1")})
+			if listenErr != nil {
+				t.Fatal(listenErr)
+			}
+			port := listener.Addr().(*net.TCPAddr).Port
+			listener.Close()
+			c, err = NewCluster(Config{
+				NodeName: name, BindAddr: "127.0.0.1", BindPort: port, Peers: peers,
+				SecretKey: []byte("0123456789abcdef0123456789abcdef"),
+			})
+			if err == nil || !strings.Contains(err.Error(), "address already in use") {
+				break
+			}
 		}
-		port := listener.Addr().(*net.TCPAddr).Port
-		listener.Close()
-		c, err := NewCluster(Config{NodeName: name, BindAddr: "127.0.0.1", BindPort: port, Peers: peers})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -45,8 +56,8 @@ func TestBroadcastReachesEveryPeer(t *testing.T) {
 		peer.RegisterRateLimitHandler(record(MessageTypeRateLimit))
 		peer.RegisterAuthRateLimitHandler(record(MessageTypeAuthRateLimit))
 	}
-	if got := sender.NumMembers(); got != peers+1 {
-		t.Fatalf("sender sees %d members, want %d", got, peers+1)
+	if !waitFor(2*time.Second, func() bool { return sender.NumMembers() == peers+1 }) {
+		t.Fatalf("sender sees %d members, want %d", sender.NumMembers(), peers+1)
 	}
 
 	const payload = `{"fixture":"every peer"}`
