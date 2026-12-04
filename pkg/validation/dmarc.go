@@ -31,6 +31,7 @@ type DMARCResult struct {
 	Policy         string   // Domain's DMARC policy: none, quarantine, or reject
 	SPFAligned     bool     // Whether SPF passed AND domain aligned with From header
 	DKIMAligned    bool     // Whether DKIM passed AND domain aligned with From header
+	DKIMResult     string   // pass, fail, none, or error when DKIM was checked
 	FailureReasons []string // List of reasons why validation failed
 	NoDMARCRecord  bool     // Whether domain has no DMARC record
 	ShouldBeJunk   bool     // Whether message should be marked as junk (no DMARC + SPF/DKIM failure)
@@ -190,7 +191,12 @@ func CheckDMARC(ctx context.Context, rawEmail string, spfResult *SPFResult, quar
 		LookupTXT: lookupTXT,
 	}
 	verifications, err := dkim.VerifyWithOptions(reader, verifyOpts)
+	result.DKIMResult = "none"
+	if len(verifications) > 0 {
+		result.DKIMResult = "fail"
+	}
 	if err != nil && err != io.EOF {
+		result.DKIMResult = "error"
 		logger.Warn("DKIM verification error", "error", err, "from_domain", fromDomain)
 		result.FailureReasons = append(result.FailureReasons, fmt.Sprintf("DKIM verification error: %v", err))
 	}
@@ -263,6 +269,7 @@ func CheckDMARC(ctx context.Context, rawEmail string, spfResult *SPFResult, quar
 			}
 
 			// DKIM signature is valid and not expired, check domain alignment
+			result.DKIMResult = "pass"
 			signingDomain := v.Domain
 
 			// Check DKIM alignment based on DMARC alignment mode
@@ -298,6 +305,9 @@ func CheckDMARC(ctx context.Context, rawEmail string, spfResult *SPFResult, quar
 			}
 		} else {
 			// DKIM verification failed
+			if dkim.IsTempFail(v.Err) && result.DKIMResult != "pass" {
+				result.DKIMResult = "error"
+			}
 			logger.Warn("DKIM signature verification failed",
 				"signing_domain", v.Domain,
 				"identifier", v.Identifier,

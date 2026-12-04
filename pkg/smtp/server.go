@@ -299,7 +299,7 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 		sessionCtx := SessionContext{
 			RemoteAddr: remoteAddr,
 		}
-		if err := be.RateLimiter.CheckRateLimit(sessionCtx); err != nil {
+		if err := be.RateLimiter.checkRateLimit(sessionCtx, be.Metrics); err != nil {
 			be.Logger.Info("Rejecting connection - rate limit exceeded",
 				"server", be.ServerConfig.Name,
 				"remote_addr", remoteAddr,
@@ -1374,7 +1374,7 @@ func (s *Session) Mail(ctx context.Context, from string, opts *smtp.MailOptions)
 			To:                s.to, // May be empty at this point
 			AuthenticatedUser: s.authenticatedUser,
 		}
-		if err := s.rateLimiter.CheckRateLimit(sessionCtx); err != nil {
+		if err := s.rateLimiter.checkRateLimit(sessionCtx, s.metrics); err != nil {
 			s.Logger.Warn("Rate limit exceeded for sender", "from", from, "error", err)
 			return &smtp.SMTPError{
 				Code:         421,
@@ -1472,7 +1472,7 @@ func (s *Session) Rcpt(ctx context.Context, to string, opts *smtp.RcptOptions) e
 			To:                slices.Concat(s.to, []string{to}),
 			AuthenticatedUser: s.authenticatedUser,
 		}
-		if err := s.rateLimiter.CheckRateLimit(sessionCtx); err != nil {
+		if err := s.rateLimiter.checkRateLimit(sessionCtx, s.metrics); err != nil {
 			s.Logger.Warn("Rate limit exceeded for recipient", "to", to, "error", err)
 			return &smtp.SMTPError{
 				Code:         421,
@@ -1769,8 +1769,11 @@ func (s *Session) performPreDeliveryChecks(ctx context.Context, rawEmail string)
 			s.metrics.SMTPDMARCChecks.WithLabelValues(s.serverName(), "error").Inc()
 		}
 	} else if dmarcResult != nil {
-		// Record DMARC check result in metrics
+		// Record DKIM and DMARC results independently.
 		if s.metrics != nil {
+			if dmarcResult.DKIMResult != "" {
+				s.metrics.SMTPDKIMChecks.WithLabelValues(s.serverName(), dmarcResult.DKIMResult).Inc()
+			}
 			if dmarcResult.Pass {
 				s.metrics.SMTPDMARCChecks.WithLabelValues(s.serverName(), "pass").Inc()
 			} else {

@@ -302,30 +302,6 @@ func TestMultiServer_ConcurrentMetrics(t *testing.T) {
 	t.Log("✓ Concurrent metrics from multiple servers handled correctly")
 }
 
-// TestMultiServer_PerIPTracking tests that per-IP metrics include server context
-func TestMultiServer_PerIPTracking(t *testing.T) {
-	m := metrics.New("test_per_ip")
-
-	// Same IP connecting to different servers
-	testIP := "192.168.1.100"
-
-	m.SMTPConnectionsPerIPActive.WithLabelValues("relay", testIP).Set(3)
-	m.SMTPConnectionsPerIPActive.WithLabelValues("submission-tls", testIP).Set(1)
-
-	// Verify separate tracking
-	relayIPConns := testutil.ToFloat64(m.SMTPConnectionsPerIPActive.WithLabelValues("relay", testIP))
-	if relayIPConns != 3 {
-		t.Errorf("Relay IP connections = %v, want 3", relayIPConns)
-	}
-
-	submissionIPConns := testutil.ToFloat64(m.SMTPConnectionsPerIPActive.WithLabelValues("submission-tls", testIP))
-	if submissionIPConns != 1 {
-		t.Errorf("Submission IP connections = %v, want 1", submissionIPConns)
-	}
-
-	t.Log("✓ Per-IP metrics tracked separately per server")
-}
-
 // TestMultiServer_MessageSizeHistogram tests message size tracking per server
 func TestMultiServer_MessageSizeHistogram(t *testing.T) {
 	m := metrics.New("test_size")

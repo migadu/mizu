@@ -63,7 +63,7 @@ type Cluster struct {
 	// Leader election
 	leader    string
 	leaderMtx sync.RWMutex
-	metrics   *metrics.Metrics // optional; publishes the cluster leader gauge
+	metrics   *metrics.Metrics // optional; publishes membership and leadership gauges
 
 	// Membership confirmation (see membershipConfirmed)
 	peers             []string
@@ -415,6 +415,10 @@ func (c *Cluster) updateLeader() {
 	}
 
 	members := c.ml.Members()
+	m := c.metrics
+	if m != nil && m.ClusterMembers != nil {
+		m.ClusterMembers.Set(float64(len(members)))
+	}
 	if len(members) == 0 {
 		c.leaderMtx.Unlock()
 		return
@@ -426,7 +430,6 @@ func (c *Cluster) updateLeader() {
 		// is happening on the other side of a partition.
 		hadLeader := c.leader
 		c.leader = ""
-		m := c.metrics
 		localName := c.ml.LocalNode().Name
 		c.leaderMtx.Unlock()
 
@@ -452,7 +455,6 @@ func (c *Cluster) updateLeader() {
 	oldLeader := c.leader
 	changed := oldLeader != newLeader
 	c.leader = newLeader
-	m := c.metrics
 	c.leaderMtx.Unlock()
 
 	if changed {
@@ -633,8 +635,8 @@ func clusterSize(peers []string, localIPs map[string]bool, localPort int, lookup
 	return len(distinct) + 1, self
 }
 
-// SetMetrics attaches the metrics instance so the cluster can publish the
-// leader gauge, and immediately reflects the current leadership state.
+// SetMetrics attaches metrics and immediately publishes the current membership
+// and leadership state.
 func (c *Cluster) SetMetrics(m *metrics.Metrics) {
 	c.leaderMtx.Lock()
 	c.metrics = m

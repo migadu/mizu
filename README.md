@@ -214,11 +214,13 @@ mizu-admin -server http://localhost:8080 -config config.toml stats
 
 ### Key Metrics
 - `mizu_smtp_connections_total`: Total SMTP connections
-- `mizu_smtp_messages_received`: Messages received
-- `mizu_smtp_messages_rejected`: Messages rejected (with reason labels)
+- `mizu_smtp_messages_received_total`: Messages received
+- `mizu_smtp_messages_rejected_total`: Messages rejected (with reason labels)
 - `mizu_circuit_breaker_state`: Circuit breaker state
-- `mizu_rate_limit_exceeded`: Rate limit violations
-- `mizu_smtp_spf_checks`, `mizu_smtp_dkim_checks`, `mizu_smtp_dmarc_checks`, `mizu_smtp_arc_checks`: Validation results
+- `mizu_rate_limit_checks_total{dimension,result}`: Rate limit checks at connect, MAIL FROM, and RCPT TO (`allowed` or `rejected`)
+- `mizu_rate_limit_violations_total{dimension}`: Rate limit violations
+- `mizu_smtp_spf_checks_total`, `mizu_smtp_dkim_checks_total`, `mizu_smtp_dmarc_checks_total`, `mizu_smtp_arc_checks_total`: Validation results
+- `mizu_cluster_members_total`: Current number of cluster members visible from this node
 - `mizu_tls_cert_expiry_seconds{domain,key_type}`: Unix timestamp at which the
   certificate **this node would serve** expires; `0` means it has none. Each node
   reports what it would actually hand out, so a node left behind on a stale
