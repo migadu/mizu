@@ -4,10 +4,12 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
 	"strings"
+	"time"
 )
 
 // requireHTTPSURL enforces that a token-bearing endpoint uses https:// so that
@@ -383,6 +385,21 @@ func (s *ServerConfig) Validate() error {
 	}
 	if s.proxyTrustedNets, err = ParseIPList(s.ProxyProtocolTrusted); err != nil {
 		return fmt.Errorf("proxy_protocol_trusted: %w", err)
+	}
+
+	// These intervals become time.Durations in the background loops.
+	const maxIntervalSeconds = math.MaxInt64 / int64(time.Second)
+	for _, interval := range []struct {
+		field   string
+		seconds int
+	}{
+		{"rate_limit.gossip_interval_seconds", s.RateLimit.GossipIntervalSeconds},
+		{"distributed.gossip_interval_seconds", s.Distributed.GossipIntervalSeconds},
+		{"distributed.s3_sync_interval_seconds", s.Distributed.S3SyncIntervalSeconds},
+	} {
+		if interval.seconds < 0 || int64(interval.seconds) > maxIntervalSeconds {
+			return fmt.Errorf("%s must be between 0 (use default) and %d seconds, got %d", interval.field, maxIntervalSeconds, interval.seconds)
+		}
 	}
 
 	// Validate distributed tracking
