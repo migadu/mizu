@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/mail"
 	"strings"
@@ -13,9 +14,11 @@ import (
 	"github.com/emersion/go-msgauth/authres"
 	"github.com/emersion/go-msgauth/dkim"
 	"github.com/emersion/go-msgauth/dmarc"
+	"golang.org/x/net/idna"
 	"golang.org/x/net/publicsuffix"
-	"log/slog"
 )
+
+var dmarcIDNA = idna.New(idna.MapForLookup(), idna.BidiRule(), idna.VerifyDNSLength(true))
 
 // dmarcLookup is a function variable that can be replaced in tests for mocking.
 // The lookupTXT argument is used to perform the underlying DNS TXT query so the
@@ -129,7 +132,15 @@ func CheckDMARC(ctx context.Context, rawEmail string, spfResult *SPFResult, quar
 			FailureReasons: []string{"invalid From address format"},
 		}, nil
 	}
-	fromDomain := parts[1]
+	// RFC 8616 section 6 requires A-labels before DMARC processing.
+	fromDomain, err := dmarcIDNA.ToASCII(parts[1])
+	if err != nil {
+		return &DMARCResult{
+			Pass:           false,
+			Policy:         "none",
+			FailureReasons: []string{"invalid From address format"},
+		}, nil
+	}
 
 	// Create result structure
 	result := &DMARCResult{
@@ -187,7 +198,24 @@ func CheckDMARC(ctx context.Context, rawEmail string, spfResult *SPFResult, quar
 	// Verify DKIM signatures using the same resolver-aware TXT lookup
 	reader := strings.NewReader(rawEmail)
 	verifyOpts := &dkim.VerifyOptions{
-		LookupTXT: lookupTXT,
+		LookupTXT: func(name string) ([]string, error) {
+			// RFC 8616 permits U-labels in DKIM selector and signing domain tags.
+			// Convert for DNS without changing the signed header or the _domainkey label.
+			const keyLabel = "._domainkey."
+			selector, domain, ok := strings.Cut(name, keyLabel)
+			if !ok {
+				return nil, fmt.Errorf("invalid DKIM lookup name %q", name)
+			}
+			selector, err := dmarcIDNA.ToASCII(selector)
+			if err != nil {
+				return nil, err
+			}
+			domain, err = dmarcIDNA.ToASCII(domain)
+			if err != nil {
+				return nil, err
+			}
+			return lookupTXT(selector + keyLabel + domain)
+		},
 	}
 	verifications, err := dkim.VerifyWithOptions(reader, verifyOpts)
 	if err != nil && err != io.EOF {
@@ -267,17 +295,12 @@ func CheckDMARC(ctx context.Context, rawEmail string, spfResult *SPFResult, quar
 
 			// Check DKIM alignment based on DMARC alignment mode
 			alignmentMode := "relaxed"
-			aligned := false
-			if !noDMARCRecord && record.DKIMAlignment == dmarc.AlignmentStrict {
-				// Strict alignment: exact domain match
+			isStrict := !noDMARCRecord && record.DKIMAlignment == dmarc.AlignmentStrict
+			if isStrict {
 				alignmentMode = "strict"
-				aligned = strings.EqualFold(signingDomain, fromDomain)
-			} else {
-				// Relaxed alignment (default): organizational domain match
-				aligned = isAligned(fromDomain, signingDomain, false)
 			}
 
-			if aligned {
+			if isAligned(fromDomain, signingDomain, isStrict) {
 				result.DKIMAligned = true
 				logger.Info("DKIM signature passed and aligned",
 					"from_domain", fromDomain,
@@ -380,9 +403,15 @@ func CheckDMARC(ctx context.Context, rawEmail string, spfResult *SPFResult, quar
 // isAligned checks if two domains are aligned according to DMARC rules
 // Alignment ensures the authenticated domain matches the visible From domain
 func isAligned(fromDomain, authDomain string, strict bool) bool {
-	// Normalize domains for comparison
-	fromDomain = strings.ToLower(strings.TrimSpace(fromDomain))
-	authDomain = strings.ToLower(strings.TrimSpace(authDomain))
+	// Compare equivalent domains in their canonical A-label form.
+	fromDomain, err := dmarcIDNA.ToASCII(strings.TrimSpace(fromDomain))
+	if err != nil {
+		return false
+	}
+	authDomain, err = dmarcIDNA.ToASCII(strings.TrimSpace(authDomain))
+	if err != nil {
+		return false
+	}
 
 	if strict {
 		// Strict alignment requires exact domain match
