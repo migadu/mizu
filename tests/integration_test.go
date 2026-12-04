@@ -1,10 +1,8 @@
-//go:build integration
-// +build integration
-
 package tests
 
 import (
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,8 +10,6 @@ import (
 
 	"migadu/mizu/pkg/config"
 	"migadu/mizu/pkg/stats"
-
-	"log/slog"
 )
 
 // TestStatsIntegration tests the stats system integration
@@ -28,7 +24,7 @@ func TestStatsIntegration(t *testing.T) {
 		1*time.Minute,
 		nil,
 		0, // maxIPEntries (unlimited for test)
-		0, // maxDomainEntries (unlimited for test)
+		0, // maxSrvDomainEntries (unlimited for test)
 		0, // bufferSize (use default)
 		logger,
 	)
@@ -70,9 +66,7 @@ func TestStatsIntegration(t *testing.T) {
 
 		// Check that reputation can be queried (may be 0 due to insufficient data, that's okay)
 		_, ipRep := statsMgr.CheckIPReputation(testIP)
-		_, domainRep := statsMgr.CheckDomainReputation(testDomain)
-
-		t.Logf("Test IP reputation: %f, Test domain reputation: %f", ipRep, domainRep)
+		t.Logf("Test IP reputation: %f", ipRep)
 	})
 
 	// Final verification that the manager is not nil
@@ -91,9 +85,15 @@ func TestConfigIntegration(t *testing.T) {
 	configContent := `
 local = true
 
-[smtp]
+[[server]]
+name = "test-relay"
+type = "relay"
 listen_addr = ":2525"
-domain = "mail.test.com"
+hostname = "mail.test.com"
+
+[server.delivery]
+max_retry_attempts = 1
+http_timeout_seconds = 5
 `
 
 	err := os.WriteFile(configPath, []byte(configContent), 0644)
@@ -105,13 +105,19 @@ domain = "mail.test.com"
 	if err != nil {
 		t.Fatalf("LoadConfig failed: %v", err)
 	}
-
-	if cfg.SMTP.ListenAddr != ":2525" {
-		t.Errorf("SMTP.ListenAddr = %s; want :2525", cfg.SMTP.ListenAddr)
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("config validation failed: %v", err)
 	}
 
-	if cfg.SMTP.Domain != "mail.test.com" {
-		t.Errorf("SMTP.Domain = %s; want mail.test.com", cfg.SMTP.Domain)
+	if len(cfg.Servers) != 1 {
+		t.Fatalf("len(Servers) = %d; want 1", len(cfg.Servers))
+	}
+	server := cfg.Servers[0]
+	if server.ListenAddr != ":2525" {
+		t.Errorf("Server.ListenAddr = %s; want :2525", server.ListenAddr)
+	}
+	if server.Hostname != "mail.test.com" {
+		t.Errorf("Server.Hostname = %s; want mail.test.com", server.Hostname)
 	}
 
 	if !cfg.Local {
@@ -140,7 +146,7 @@ func TestComponentsIntegration(t *testing.T) {
 		1*time.Minute,
 		nil,
 		0, // maxIPEntries (unlimited for test)
-		0, // maxDomainEntries (unlimited for test)
+		0, // maxSrvDomainEntries (unlimited for test)
 		0, // bufferSize (use default)
 		logger,
 	)
