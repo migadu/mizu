@@ -487,6 +487,15 @@ func (s *ServerConfig) ApplyDefaults(defaults DefaultsConfig) {
 	if s.MaxRecipientsPerMessage == 0 {
 		s.MaxRecipientsPerMessage = 100
 	}
+	if s.RateLimit.GossipIntervalSeconds == 0 {
+		s.RateLimit.GossipIntervalSeconds = 5
+	}
+	if s.Distributed.GossipIntervalSeconds == 0 {
+		s.Distributed.GossipIntervalSeconds = 5
+	}
+	if s.Distributed.S3SyncIntervalSeconds == 0 {
+		s.Distributed.S3SyncIntervalSeconds = 30
+	}
 
 	// LegacyAuthCap defaults to true for Microsoft client compatibility
 	// (uses pointer to detect unset); see the field comment.
