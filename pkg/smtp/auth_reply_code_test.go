@@ -14,7 +14,7 @@ import (
 	"migadu/mizu/pkg/config"
 
 	"github.com/emersion/go-sasl"
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 	"golang.org/x/crypto/bcrypt"
 )
 

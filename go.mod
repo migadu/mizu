@@ -12,10 +12,10 @@ require (
 	github.com/emersion/go-message v0.18.2
 	github.com/emersion/go-msgauth v0.7.0
 	github.com/emersion/go-sasl v0.0.0-20241020182733-b788ff22d5a6
-	github.com/emersion/go-smtp v0.21.3
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/hashicorp/memberlist v0.5.3
 	github.com/migadu/emailutil v0.0.0-20260910140846-955a3017f9e3
+	github.com/migadu/go-smtp v1.0.3
 	github.com/migadu/passwd v0.0.0-20260815055905-ea3ab9a0a7d0
 	github.com/migadu/spf v1.0.0
 	github.com/pires/go-proxyproto v0.12.0
@@ -24,8 +24,6 @@ require (
 	golang.org/x/crypto v0.53.0
 	golang.org/x/net v0.55.0
 )
-
-replace github.com/emersion/go-smtp => github.com/migadu/go-smtp v0.0.0-20260815141737-8c80850aaeaf
 
 require (
 	github.com/armon/go-metrics v0.4.1 // indirect

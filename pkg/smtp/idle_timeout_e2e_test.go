@@ -11,7 +11,7 @@ import (
 	"migadu/mizu/pkg/config"
 	"migadu/mizu/pkg/logging"
 
-	gosmtp "github.com/emersion/go-smtp"
+	gosmtp "github.com/migadu/go-smtp"
 )
 
 // TestE2E_PauseBeforeEHLOBoundedByReadTimeout pins down which layer owns the

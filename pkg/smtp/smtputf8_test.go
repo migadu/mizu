@@ -9,7 +9,7 @@ import (
 
 	"migadu/mizu/pkg/config"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // SMTPUTF8 is not offered, but go-smtp's parser accepts raw UTF-8 in an
