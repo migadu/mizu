@@ -14,7 +14,6 @@ import (
 	"net"
 	net_http "net/http"
 	"net/mail"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,8 +29,8 @@ import (
 	"migadu/mizu/pkg/validation"
 
 	"github.com/emersion/go-msgauth/authres"
-	"github.com/emersion/go-smtp"
 	"github.com/migadu/emailutil"
+	"github.com/migadu/go-smtp"
 )
 
 // Session timeouts, in the order they bind.
@@ -210,6 +209,11 @@ type Backend struct {
 // The asymmetry is deliberate: err is checked first, so an implementation that
 // signals a rejection with an error can only ever be too lenient (a 4xx), never
 // too harsh. Only return (false, nil) when the account itself is absent.
+//
+// A wrong password is still an error, but one that wraps ErrCredentialRejected:
+// the reply stays a temporary 454, and the session records the attempt as a
+// failure with the auth rate limiter. Errors that do not wrap it (backend
+// failures, denied accounts) are not counted.
 type Authenticator interface {
 	Authenticate(username, password string) (bool, error)
 	CanSendAs(authenticatedUser, fromAddress string) bool
@@ -228,21 +232,38 @@ type Authenticator interface {
 	SenderIdentity(authenticatedUser string) string
 }
 
-// EHLO/HELO is called for the HELO/EHLO command.
-// This implements the optional smtp.EHLOBackend interface
-func (be *Backend) EHLO(hostname string) error {
-	// This is called by go-smtp when EHLO is received
-	// We don't do validation here as it's done in the session
-	return nil
-}
-
-// NewSession is called when a new SMTP session is started.
-// It performs initial validation (blacklists, reverse DNS) before creating a session.
+// NewSession is called by go-smtp for a HELO/EHLO that needs a session;
+// c.Hostname() is the name the greeting proposes. A new session is created only
+// after the connection's checks (shutdown, rate limit, connection limit, DNSBL,
+// reverse DNS, reputation).
+//
+// go-smtp (github.com/migadu/go-smtp v1.0.3, Backend.NewSession) also calls it
+// for a repeated greeting, with the connection's session still installed
+// (c.Session()). Returning that session keeps it: go-smtp calls Reset instead
+// of Logout. A different session replaces it only on success, and go-smtp
+// then logs the old one out itself; an error refuses the greeting and leaves
+// the old session installed, with its transaction and its greeting. So
+// NewSession never logs out c.Session(): after a refusal, that session would
+// go on answering MAIL and RCPT with its connection slot, ActiveSessionsWg
+// slot and context already given back. A session of its own it returns, to be
+// kept (greetAgain).
+//
+// STARTTLS (and XCLIENT) logs the session out and forgets the greeting, so the
+// greeting that must follow finds no session and gets a new one. After a
+// successful AUTH, go-smtp keeps the session across greetings without calling
+// NewSession.
 func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
-	// Check if server is shutting down
+	prev := c.Session()
+
+	// Check if server is shutting down. This is the one check a repeated
+	// greeting gets; refused, it leaves the session as it was.
 	select {
 	case <-be.ShutdownChan:
-		be.Logger.Info("Server shutting down - rejecting new connection")
+		if prev != nil {
+			be.Logger.Info("Server shutting down - refusing a repeated greeting")
+		} else {
+			be.Logger.Info("Server shutting down - rejecting new connection")
+		}
 		return nil, &smtp.SMTPError{
 			Code:         421,
 			EnhancedCode: smtp.EnhancedCode{4, 3, 2},
@@ -252,24 +273,16 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 		// Continue with session creation
 	}
 
-	// If the client sends EHLO/HELO multiple times on the same connection (e.g. after
-	// STARTTLS fails or due to a misbehaving client), the go-smtp library calls NewSession
-	// again without calling Logout on the previous session first. Release the old session's
-	// connection slot now to prevent the counter from leaking.
-	if prev := c.Session(); prev != nil {
-		// We must cast to *Session to access our custom Logout method if needed,
-		// but since Session interface has Logout, we can just call it.
-		// However, we need to be careful about what Logout does.
-		// Our Logout releases the connection slot.
-		if err := prev.Logout(); err != nil {
-			be.Logger.Error("Failed to logout previous session", "error", err)
-		}
-		// Explicitly set the session to nil on the connection to prevent double-logout
-		// or other issues if go-smtp tries to use it later (though it shouldn't).
-		// Note: go-smtp doesn't expose a SetSession method on Conn interface,
-		// but we are in NewSession which is called by go-smtp, and it will overwrite
-		// the session on the connection after this function returns successfully.
+	// A repeated greeting keeps this connection's session, and with it the
+	// connection slot, the ActiveSessionsWg slot and the budgets it holds:
+	// nothing below runs again for the connection.
+	if s, ok := prev.(*Session); ok && s.conn == c {
+		s.greetAgain(c.Hostname())
+		return s, nil
 	}
+	// Any other session on the connection (this backend makes none) is
+	// replaced below. go-smtp logs it out once the replacement is installed,
+	// and keeps it untouched if the greeting is refused.
 
 	// Extract IP without port for all subsequent operations
 	remoteAddrWithPort := c.Conn().RemoteAddr().String()
@@ -294,7 +307,7 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 	sessionCreated := false
 
 	// Check rate limit (prevent rapid connection attempts)
-	// At this point, we only have IP information, so only IP-based dimensions will be checked
+	// Connect stage: charges the dimensions whose unit is "connections".
 	if be.RateLimiter != nil {
 		sessionCtx := SessionContext{
 			RemoteAddr: remoteAddr,
@@ -319,12 +332,23 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 	}
 
 	// Check connection limits (DoS protection)
-	// Use distributed tracker if available, otherwise fall back to local tracker
-	tracker := be.ConnTracker
-	if be.DistTracker != nil {
-		// Distributed tracker wraps local tracker
-		if err := be.DistTracker.TryAcquire(remoteAddr); err != nil {
-			be.Logger.Info("Rejecting connection - distributed connection limit exceeded",
+	// Use distributed tracker if available, otherwise fall back to local tracker.
+	// The slot is a lease owned by the session: Logout gives it back, and if the
+	// reaper has already taken it by then, that release is a no-op rather than a
+	// second decrement.
+	var connLease *ConnLease
+	if be.DistTracker != nil || be.ConnTracker != nil {
+		var err error
+		limitKind := "connection limit exceeded"
+		if be.DistTracker != nil {
+			// Distributed tracker wraps local tracker
+			limitKind = "distributed connection limit exceeded"
+			connLease, err = be.DistTracker.Acquire(remoteAddr)
+		} else {
+			connLease, err = be.ConnTracker.Acquire(remoteAddr)
+		}
+		if err != nil {
+			be.Logger.Info("Rejecting connection - "+limitKind,
 				"server", be.ServerConfig.Name,
 				"remote_addr", remoteAddr,
 				"error", err)
@@ -337,25 +361,7 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 		// Ensure connection is released if we fail to create session
 		defer func() {
 			if !sessionCreated {
-				be.DistTracker.Release(remoteAddr)
-			}
-		}()
-	} else if tracker != nil {
-		if err := tracker.TryAcquire(remoteAddr); err != nil {
-			be.Logger.Info("Rejecting connection - connection limit exceeded",
-				"server", be.ServerConfig.Name,
-				"remote_addr", remoteAddr,
-				"error", err)
-			return nil, &smtp.SMTPError{
-				Code:         421,
-				EnhancedCode: smtp.EnhancedCode{4, 3, 2},
-				Message:      "too many connections, please try again later",
-			}
-		}
-		// Ensure connection is released if we fail to create session
-		defer func() {
-			if !sessionCreated {
-				tracker.Release(remoteAddr)
+				connLease.Release()
 			}
 		}()
 	}
@@ -420,9 +426,9 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 	if be.DistTracker != nil {
 		activeConnections = be.DistTracker.GetTotalCount()
 		connectionsFromIP = be.DistTracker.GetCountForIP(remoteAddr)
-	} else if tracker != nil {
-		activeConnections = tracker.GetTotalCount()
-		connectionsFromIP = tracker.GetCountForIP(remoteAddr)
+	} else if be.ConnTracker != nil {
+		activeConnections = be.ConnTracker.GetTotalCount()
+		connectionsFromIP = be.ConnTracker.GetCountForIP(remoteAddr)
 	}
 
 	be.Logger.Info("Client connected",
@@ -598,17 +604,24 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 				}
 
 				// Check hostname whitelist (PTR suffix match)
-				if !isWhitelisted && ptrRecord != "" {
-					for _, whitelistHost := range be.ServerConfig.Reputation.WhitelistHosts {
-						if be.matchHostWhitelist(ptrRecord, whitelistHost) {
-							be.Logger.Info("Hostname is whitelisted - skipping reputation check",
-								"server", be.ServerConfig.Name,
-								"remote_addr", remoteAddr,
-								"remote_host", ptrRecord,
-								"whitelist_host", whitelistHost)
-							isWhitelisted = true
-							break
-						}
+				if !isWhitelisted && ptrRecord != "" && len(be.ServerConfig.Reputation.WhitelistHosts) > 0 {
+					fwdCtx, fwdCancel := context.WithTimeout(context.Background(), time.Duration(be.GlobalConfig.DNS.TimeoutSeconds)*time.Second)
+					// Cached when possible: this runs on every greeting that
+					// opens a session (a connection's first, and the one after
+					// STARTTLS) from the highest-volume (whitelisted) senders.
+					lookupHost := be.DNSResolver.LookupHost
+					if be.DNSCache != nil {
+						lookupHost = be.DNSCache.LookupHost
+					}
+					whitelistHost, ok := be.ptrWhitelisted(fwdCtx, ptrRecord, ip, be.ServerConfig.Reputation.WhitelistHosts, lookupHost)
+					fwdCancel()
+					if ok {
+						be.Logger.Info("Hostname is whitelisted - skipping reputation check",
+							"server", be.ServerConfig.Name,
+							"remote_addr", remoteAddr,
+							"remote_host", ptrRecord,
+							"whitelist_host", whitelistHost)
+						isWhitelisted = true
 					}
 				}
 
@@ -685,6 +698,7 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 		dnsResolver:        be.DNSResolver,
 		dnsCache:           be.DNSCache,
 		connTracker:        be.ConnTracker,
+		connLease:          connLease,
 		distTracker:        be.DistTracker,
 		rateLimiter:        be.RateLimiter,
 		metrics:            be.Metrics,
@@ -773,6 +787,38 @@ func (be *Backend) matchHostWhitelist(ptrHost string, whitelistHost string) bool
 	return strings.HasSuffix(ptrHost, "."+whitelistHost)
 }
 
+// ptrWhitelisted reports whether a client's PTR name earns the reputation
+// whitelist, returning the entry it matched.
+//
+// The PTR name alone is not evidence: the owner of an IP controls its reverse
+// zone and can make it claim any name. It only counts once the name resolves
+// forward to the same address (forward-confirmed reverse DNS). The forward
+// lookup is done only for names that match the whitelist, so it costs nothing
+// for ordinary connections; a failed lookup means "not confirmed".
+func (be *Backend) ptrWhitelisted(ctx context.Context, ptrHost string, clientIP net.IP, whitelistHosts []string, lookupHost func(context.Context, string) ([]string, error)) (string, bool) {
+	matched := ""
+	for _, whitelistHost := range whitelistHosts {
+		if be.matchHostWhitelist(ptrHost, whitelistHost) {
+			matched = whitelistHost
+			break
+		}
+	}
+	if matched == "" || clientIP == nil {
+		return "", false
+	}
+
+	addrs, err := lookupHost(ctx, strings.TrimSuffix(ptrHost, "."))
+	if err != nil {
+		return "", false
+	}
+	for _, addr := range addrs {
+		if parsed := net.ParseIP(addr); parsed != nil && parsed.Equal(clientIP) {
+			return matched, true
+		}
+	}
+	return "", false
+}
+
 // Session represents an active SMTP session for an incoming email.
 // It tracks the SMTP conversation state and enforces protocol requirements.
 type Session struct {
@@ -783,7 +829,6 @@ type Session struct {
 	from           string                 // Sender's email address (MAIL FROM)
 	to             []string               // Recipient email addresses (RCPT TO)
 	remoteAddr     string                 // Remote IP:port of the client
-	mailData       bytes.Buffer           // Buffer to store the raw email body
 	serverConfig   *config.ServerConfig   // Server-specific configuration (this server instance)
 	globalConfig   *config.Config         // Global configuration (shared across servers)
 	tlsState       *tls.ConnectionState   // TLS connection state (nil if not using TLS)
@@ -793,6 +838,7 @@ type Session struct {
 	dnsResolver    *net.Resolver          // DNS resolver (custom or system default)
 	dnsCache       *dns.CachingWrapper    // Caching wrapper around dnsResolver (preferred for TXT/MX lookups)
 	connTracker    *ConnectionTracker     // Connection tracker for DoS protection
+	connLease      *ConnLease             // This session's connection slot (nil when no tracker is configured)
 	distTracker    *DistributedTracker    // Distributed connection tracker (optional, for cluster-wide limits)
 	rateLimiter    *RateLimiter           // Multi-dimensional rate limiter
 	metrics        *metrics.Metrics       // Prometheus metrics for observability
@@ -873,8 +919,36 @@ func (s *Session) serverType() string {
 	return "unknown"
 }
 
-// Helo is called for the HELO/EHLO command.
-// RFC 5321 requires this to be the first command in an SMTP session.
+// greetAgain readies s for a repeated HELO/EHLO on its connection that keeps
+// it: NewSession returns s, and go-smtp then calls Reset, which ends any
+// transaction (from, to, the per-message results, commandState back to after
+// HELO) and rotates the trace ID. Everything else NewSession set up belongs to
+// the connection or to the session's life, and stays:
+//
+//   - the peer (remoteAddr, ptr), the transport (conn, netConn, tlsState: only
+//     STARTTLS changes it, and go-smtp logs the session out there), ctx and
+//     the backend's collaborators;
+//   - connLease, the ActiveSessionsWg slot and the active-session count, one
+//     each per connection until Logout. The connect-stage rate limit is not
+//     charged again, and DNSBL, reverse DNS and reputation are not checked
+//     again: they are about the peer;
+//   - sessionDeadline and the lease's age, which the reaper holds against
+//     max_connection_duration: greeting again must not buy more time;
+//   - isAuthenticated and authenticatedUser: go-smtp calls NewSession only
+//     before AUTH.
+//
+// Only the name belongs to the greeting. Session.Mail checks and records the
+// greeting's name when the session has none, so forgetting the old one
+// subjects the new one to the checks a first greeting's name gets, at the same
+// point.
+func (s *Session) greetAgain(hostname string) {
+	s.Logger.Info("Repeated greeting - keeping the session", "hostname", hostname)
+	s.helo = ""
+}
+
+// Helo checks and records a HELO/EHLO name. go-smtp answers HELO/EHLO itself
+// and never calls it (Session.Mail checks the greeting's name at MAIL FROM);
+// only tests call it.
 func (s *Session) Helo(hostname string) error {
 	// Set timeout for this command
 	if err := s.setCommandTimeout(ProcessingTimeout); err != nil {
@@ -889,6 +963,13 @@ func (s *Session) Helo(hostname string) error {
 			EnhancedCode: smtp.EnhancedCode{5, 5, 1},
 			Message:      "bad sequence of commands",
 		}
+	}
+
+	// Control bytes are refused on every server type and in every mode: this
+	// is not a hostname-shape rule, so the helo_validation toggle does not
+	// govern it.
+	if err := s.rejectHeloControlBytes(hostname); err != nil {
+		return err
 	}
 
 	// Validate HELO hostname for security (skip in local development mode
@@ -926,9 +1007,53 @@ func (s *Session) heloValidationEnabled() bool {
 	return !s.serverConfig.IsSubmission()
 }
 
+// rejectHeloControlBytes refuses a HELO/EHLO argument containing an ASCII
+// control character (0x00-0x1F, 0x7F). go-smtp passes the argument through
+// unfiltered, and no legitimate client sends one. It runs unconditionally -
+// unlike validateHeloHostname, which judges the hostname's shape and is off by
+// default on submission - because the name is reused downstream (rspamd
+// request header, logs, validation URLs) where such a byte does damage: it
+// used to abort the rspamd request, and the spam check fails open.
+// Bytes >= 0x80 are deliberately allowed: Windows clients send non-ASCII
+// machine names.
+func (s *Session) rejectHeloControlBytes(hostname string) error {
+	for i := 0; i < len(hostname); i++ {
+		if c := hostname[i]; c < 0x20 || c == 0x7f {
+			s.Logger.Warn("Rejecting HELO/EHLO - control character", "hostname", hostname)
+			return &smtp.SMTPError{
+				Code:         501,
+				EnhancedCode: smtp.EnhancedCode{5, 5, 2},
+				Message:      "invalid characters in HELO hostname",
+			}
+		}
+	}
+	return nil
+}
+
+// rejectEnvelopeControlBytes refuses a MAIL FROM / RCPT TO address containing
+// an ASCII control character (0x00-0x1F, 0x7F). go-smtp's address parser
+// accepts any byte, and the envelope is reused downstream - above all as HTTP
+// header values on delivery, where net/http refuses to send such a byte: the
+// message could then never be delivered, and each attempt counted against the
+// delivery circuit breaker. No valid address contains one. Bytes >= 0x80 are
+// allowed (SMTPUTF8).
+func (s *Session) rejectEnvelopeControlBytes(command, address string) error {
+	for i := 0; i < len(address); i++ {
+		if c := address[i]; c < 0x20 || c == 0x7f {
+			s.Logger.Warn("Rejecting "+command+" - control character in address", "address", address)
+			return &smtp.SMTPError{
+				Code:         553,
+				EnhancedCode: smtp.EnhancedCode{5, 1, 3},
+				Message:      "invalid characters in address",
+			}
+		}
+	}
+	return nil
+}
+
 // validateHeloHostname checks a HELO/EHLO hostname for security issues.
-// This is called both from the explicit Helo() handler and from the Mail()
-// fallback path when go-smtp handles EHLO internally.
+// Session.Mail calls it for the greeting's name at MAIL FROM (go-smtp answers
+// HELO/EHLO itself); Session.Helo, which only tests call, does too.
 func (s *Session) validateHeloHostname(hostname string) error {
 	// Reject if HELO claims to be our own hostname or a subdomain (spoofing attempt)
 	// Case-insensitive check for robustness.
@@ -1098,6 +1223,10 @@ func (s *Session) commandContext(ctx context.Context) (context.Context, context.
 // Mail is called for the MAIL FROM command.
 // This sets the envelope sender for the SMTP transaction.
 func (s *Session) Mail(ctx context.Context, from string, opts *smtp.MailOptions) error {
+	if err := s.rejectEnvelopeControlBytes("MAIL FROM", from); err != nil {
+		return err
+	}
+
 	// Reject null sender <> (bounce messages) to prevent backscatter
 	// Check this FIRST before any other processing for security
 	if s.serverConfig.Junk.RejectNullSender && (from == "" || from == "<>") {
@@ -1109,12 +1238,19 @@ func (s *Session) Mail(ctx context.Context, from string, opts *smtp.MailOptions)
 		}
 	}
 
-	// Handle case where go-smtp library processed EHLO internally
+	// go-smtp answers HELO/EHLO itself and never calls Session.Helo, so the
+	// greeting's name is checked and recorded here, at the first MAIL FROM
+	// after the greeting. greetAgain clears it when a repeated greeting keeps
+	// the session, so a new name is checked here too. After AUTH, go-smtp
+	// keeps the session across greetings without calling NewSession, so a
+	// name an earlier MAIL FROM recorded stays.
 	if s.conn != nil {
 		heloHostname := s.conn.Hostname()
 		if heloHostname != "" && s.helo == "" {
-			// EHLO was handled by go-smtp internally — run the same
-			// validation that the explicit Helo() path uses.
+			// The same validation as the explicit Helo() path.
+			if err := s.rejectHeloControlBytes(heloHostname); err != nil {
+				return err
+			}
 			if !s.globalConfig.Local && s.heloValidationEnabled() {
 				if err := s.validateHeloHostname(heloHostname); err != nil {
 					return err
@@ -1184,7 +1320,7 @@ func (s *Session) Mail(ctx context.Context, from string, opts *smtp.MailOptions)
 				Message:      "sender address rejected: not allowed",
 			}
 		}
-		if resolved != "" && resolved != extractEmail(from) {
+		if resolved != "" && resolved != normalizeEnvelopeSender(from) {
 			s.Logger.Info("Rewrote sender to authenticated identity",
 				"user", s.authenticatedUser,
 				"from", from,
@@ -1365,17 +1501,21 @@ func (s *Session) Mail(ctx context.Context, from string, opts *smtp.MailOptions)
 	s.from = from
 	s.commandState = stateMail
 
-	// Check rate limits now that we have FROM information
-	// This allows FROM, FROM_DOMAIN, AUTHENTICATED_USER, and IP+FROM combination checks
+	// Mail stage: charges the dimensions whose unit is "messages" (by default
+	// every one without a TO or TO_DOMAIN key, IP alone included), once per
+	// message.
 	if s.rateLimiter != nil {
 		sessionCtx := SessionContext{
 			RemoteAddr:        s.remoteAddr,
 			From:              from,
-			To:                s.to, // May be empty at this point
 			AuthenticatedUser: s.authenticatedUser,
+			Stage:             StageMail,
 		}
 		if err := s.rateLimiter.CheckRateLimit(sessionCtx); err != nil {
 			s.Logger.Warn("Rate limit exceeded for sender", "from", from, "error", err)
+			if s.metrics != nil {
+				s.metrics.SMTPMessagesRejected.WithLabelValues(s.serverName(), s.serverType(), "rate_limit").Inc()
+			}
 			return &smtp.SMTPError{
 				Code:         421,
 				EnhancedCode: smtp.EnhancedCode{4, 3, 2},
@@ -1401,6 +1541,9 @@ func (s *Session) Mail(ctx context.Context, from string, opts *smtp.MailOptions)
 // Rcpt is called for the RCPT TO command.
 // This validates and adds recipients to the envelope.
 func (s *Session) Rcpt(ctx context.Context, to string, opts *smtp.RcptOptions) error {
+	if err := s.rejectEnvelopeControlBytes("RCPT TO", to); err != nil {
+		return err
+	}
 	// Set timeout for this command
 	if err := s.setCommandTimeout(ProcessingTimeout); err != nil {
 		return err
@@ -1461,19 +1604,25 @@ func (s *Session) Rcpt(ctx context.Context, to string, opts *smtp.RcptOptions) e
 
 	s.commandState = stateRcpt
 
-	// Check rate limits now that we have TO information
-	// This allows TO, TO_DOMAIN, FROM+TO, AUTHENTICATED_USER, and other recipient-based combination checks
+	// Rcpt stage: charges the dimensions whose unit is "recipients" (by
+	// default every one with a TO or TO_DOMAIN key), once per recipient.
 	if s.rateLimiter != nil {
-		// Include the candidate recipient for rate limit evaluation.
-		// Use slices.Concat to avoid mutating s.to's underlying array.
+		// Evaluate the recipient being added, and only that one. The TO and
+		// TO_DOMAIN keys are built from SessionContext.To[0]; passing the whole
+		// recipient list keyed every RCPT on the transaction's FIRST recipient,
+		// so a throwaway address up front exempted everyone after it.
 		sessionCtx := SessionContext{
 			RemoteAddr:        s.remoteAddr,
 			From:              s.from,
-			To:                slices.Concat(s.to, []string{to}),
+			To:                []string{to},
 			AuthenticatedUser: s.authenticatedUser,
+			Stage:             StageRcpt,
 		}
 		if err := s.rateLimiter.CheckRateLimit(sessionCtx); err != nil {
 			s.Logger.Warn("Rate limit exceeded for recipient", "to", to, "error", err)
+			if s.metrics != nil {
+				s.metrics.SMTPMessagesRejected.WithLabelValues(s.serverName(), s.serverType(), "rate_limit").Inc()
+			}
 			return &smtp.SMTPError{
 				Code:         421,
 				EnhancedCode: smtp.EnhancedCode{4, 3, 2},
@@ -1483,6 +1632,7 @@ func (s *Session) Rcpt(ctx context.Context, to string, opts *smtp.RcptOptions) e
 	}
 
 	// Perform recipient validation if enabled
+	validated := false
 	if s.recipientValidator != nil && s.serverConfig.RecipientValidation.Enabled {
 		cmdCtx, cancel := s.commandContext(ctx)
 		result, err := s.recipientValidator.ValidateWithContext(cmdCtx, s.remoteAddr, s.ptr, s.helo, s.from, to)
@@ -1521,15 +1671,28 @@ func (s *Session) Rcpt(ctx context.Context, to string, opts *smtp.RcptOptions) e
 		}
 
 		s.Logger.Info("Recipient validation passed", "to", to)
+		validated = true
 
-		// Clear any stale delivery cache entry for this recipient.
-		// The delivery recipient cache (distTracker) caches 404/403 responses from
-		// the delivery endpoint. If the recipient validation endpoint just confirmed
-		// the recipient exists, any cached 404/403 is stale and must be removed to
-		// prevent deliverSynchronous() from rejecting the message based on outdated data.
+		// The delivery recipient cache (distTracker) holds addresses the
+		// delivery endpoint answered 404 for. Validation has just confirmed
+		// this one exists, so an entry for it is stale. Removing it stops
+		// this node gossiping it.
 		if s.distTracker != nil {
 			s.distTracker.ClearRecipientCache(to)
 		}
+	}
+
+	// A recipient the delivery endpoint answered 404 for within the recipient
+	// cache TTL (here or, by gossip, on another node) is refused here, for
+	// that recipient alone: the other recipients and the DATA that follows
+	// are unaffected. The cache is read nowhere else; it used to be read at
+	// delivery, where the one reply to DATA refused the message for every
+	// recipient. An address that recipient validation accepted is not looked
+	// up: validation is authoritative, and a peer that never heard of the
+	// clear above can gossip the entry straight back.
+	if !validated && s.distTracker != nil && s.distTracker.IsRecipientCached(to) {
+		s.Logger.Info("Rejecting RCPT TO - recipient not found (cached)", "to", to)
+		return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 1, 1}, Message: "Recipient not found"}
 	}
 
 	// Add recipient only after all checks pass
@@ -1556,7 +1719,6 @@ func (s *Session) Data(ctx context.Context, r io.Reader) (err error) {
 	if err != nil {
 		return err
 	}
-	defer s.mailData.Reset() // Ensure buffer is cleared after processing.
 
 	// 1b. If MAIL FROM was resolved to a different address (a master/token
 	// login that presented its own login string as the sender), bring the From
@@ -1639,12 +1801,35 @@ func (s *Session) readMessageData(r io.Reader) (string, error) {
 	if maxSize > 0 {
 		reader = io.LimitReader(reader, maxSize+1)
 	}
-	n, err := io.Copy(&s.mailData, reader)
+	// The buffer is local to this message. It used to live on the session,
+	// where Reset kept its capacity: one large message stayed pinned for the
+	// life of the connection.
+	var mailData bytes.Buffer
+	n, err := io.Copy(&mailData, reader)
 	if err != nil {
-		// A 552 (message exceeds MaxMessageBytes) from the underlying reader is
-		// returned as-is so the client receives the correct SMTP status.
-		s.Logger.Error("Failed to read message data", "error", err)
-		return "", err
+		// A deliberate reply from the underlying reader (552, message exceeds
+		// MaxMessageBytes) is returned as-is, and so is a BDAT transfer the
+		// client aborted with RSET: the connection is still in sync.
+		var smtpErr *smtp.SMTPError
+		if errors.As(err, &smtpErr) || errors.Is(err, smtp.ErrDataReset) {
+			s.Logger.Warn("Message data not accepted", "error", err)
+			return "", err
+		}
+		// Anything else is the transport failing mid-body: the client stalled
+		// past the block timeout, the session deadline passed, or the peer
+		// went away. That is temporary (go-smtp would turn a raw error into a
+		// permanent 554 carrying the socket error text), and the stream
+		// position is now unknown - whatever the client sends next is body,
+		// not commands - so the connection must not be reused.
+		s.Logger.Warn("Failed to read message data - closing connection", "error", err)
+		if s.netConn != nil {
+			_ = s.netConn.Close()
+		}
+		return "", &smtp.SMTPError{
+			Code:         421,
+			EnhancedCode: smtp.EnhancedCode{4, 4, 2},
+			Message:      "error reading message data, closing connection",
+		}
 	}
 	if maxSize > 0 && n > maxSize {
 		s.Logger.Warn("Rejecting message - exceeds maximum size",
@@ -1662,7 +1847,7 @@ func (s *Session) readMessageData(r io.Reader) (string, error) {
 	// message using lone-LF line endings smuggle a forged header (e.g.
 	// X-Envelope-To) past stripHeader and bypass mail-loop counting. A
 	// compliant client already sends CRLF, so this is a no-op for them.
-	rawEmail := normalizeToCRLF(s.mailData.String())
+	rawEmail := normalizeToCRLF(mailData.String())
 
 	// Record message received and size in metrics
 	if s.metrics != nil {
@@ -1956,7 +2141,7 @@ func (s *Session) performPreDeliveryChecks(ctx context.Context, rawEmail string)
 
 // deliverMessage attempts to post the email to the destination endpoint.
 // It translates delivery errors into appropriate SMTP temporary or permanent failure codes.
-// It also checks the recipient cache before attempting delivery and caches 404/403 responses.
+// A 404 for a request with one recipient is cached (deliverRequest); the cache is read at RCPT TO.
 func (s *Session) deliverMessage(ctx context.Context, rawEmail string) error {
 	// Step 1: Inject Received and X-Mizu-* headers
 	// This must happen BEFORE ARC signing so the signature covers these headers
@@ -2047,47 +2232,67 @@ func (s *Session) deliverMessage(ctx context.Context, rawEmail string) error {
 	return s.deliverSynchronous(ctx, emailWithHeaders)
 }
 
-// deliverSynchronous handles synchronous delivery
+// deliverSynchronous hands the message to the delivery backend. How depends
+// on who stamps X-Envelope-To (enable_envelope_to_header):
+//
+// Mizu stamps it (default): each recipient needs its own copy, so there is one
+// request per recipient, stopping at the first failure. SMTP gives a single
+// reply to DATA, so a failure on a later recipient makes the sender retry them
+// all - a duplicate for those already delivered, unless the backend
+// deduplicates - or bounces a message some have received.
+//
+// The backend stamps it: ONE request carries every recipient (X-Mail-To,
+// comma-separated). That is all-or-nothing as far as the sender can tell; the
+// backend publishes per recipient, and a retry of a partly published request
+// publishes only what is missing. The shared body carries no X-Envelope-To.
+// A 404 or a 403 for that request is permanent only when it carried a single
+// recipient; with several it names none of them and is a temporary failure
+// (see deliverRequest).
+//
+// In both modes the recipient cache is read only at RCPT TO (Session.Rcpt),
+// where a refusal is for that recipient alone; read here, it would fail the
+// delivery for all of them.
+//
+// A sender-supplied X-Envelope-To never gets through in either mode, or it
+// would stand as the envelope recipient.
 func (s *Session) deliverSynchronous(ctx context.Context, signedEmail string) error {
-	// Per-recipient POST to Mailqueuer. Each request is atomic: one recipient,
-	// one queue message, one S3 object. On first failure, stop and return the
-	// error — the sending MTA will retry all recipients.
-	for _, recipient := range s.to {
-		if err := s.deliverToRecipient(ctx, signedEmail, recipient); err != nil {
-			return err
+	if s.serverConfig.HeaderToggles().EnvelopeTo {
+		for _, recipient := range s.to {
+			if err := s.deliverRequest(ctx, addEnvelopeToHeader(signedEmail, recipient), []string{recipient}); err != nil {
+				return err
+			}
 		}
+	} else if err := s.deliverRequest(ctx, stripHeader(signedEmail, "X-Envelope-To"), s.to); err != nil {
+		return err
 	}
 
 	s.Logger.Info("Successfully delivered message to destination", "recipients", len(s.to))
 	return nil
 }
 
-func (s *Session) deliverToRecipient(ctx context.Context, signedEmail string, recipient string) error {
-	// Check recipient cache first (if distributed tracking is enabled)
-	if s.distTracker != nil {
-		if found, isBlocked, reason := s.distTracker.IsRecipientCached(recipient); found {
-			s.Logger.Info(fmt.Sprintf("Recipient %s found in cache: %s", recipient, reason))
-			if isBlocked {
-				return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 7, 1}, Message: "Recipient blocked by destination"}
-			}
-			return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 1, 1}, Message: "Recipient not found"}
-		}
-	}
-
-	// Add the X-Envelope-To header for this specific recipient. Delivery is
-	// per-recipient, so each delivered copy carries exactly the envelope
-	// recipient it was sent for.
-	emailForRecipient := addEnvelopeToHeader(signedEmail, recipient)
-
+// deliverRequest sends one delivery request for the given recipients and maps
+// its failure to an SMTP reply. That reply answers DATA, so it stands for
+// every recipient of the message:
+//
+//   - 413 is 552 5.3.4 and 422 is ErrInvalidRecipient, whatever the request
+//     carried.
+//   - 404 and 403 are verdicts on the request, and name a recipient only when
+//     the request carried one. Then a 404 is 550 5.1.1 and is cached against
+//     that recipient (only with a distributed tracker and a recipient cache
+//     TTL; otherwise it is 451), and a 403 is 550 5.7.1, never cached. For a
+//     request with several recipients either one is 451: a permanent reply
+//     would refuse the message for recipients the backend has nothing against.
+//   - Anything else is 451, so the sender's MTA retries.
+func (s *Session) deliverRequest(ctx context.Context, email string, recipients []string) error {
 	err := poster.PostEmailToDestinationWithContext(
 		ctx,
-		emailForRecipient,
+		email,
 		s.serverConfig.Delivery.URL,
 		s.serverConfig.Delivery.AuthToken,
 		s.serverConfig.Delivery.MaxRetryAttempts,
 		s.isJunk,
 		s.from,
-		recipient,
+		strings.Join(recipients, ","), // a comma inside an address is refused at RCPT
 		s.traceID,
 		s.authenticatedUser,
 		s.circuitBreaker,
@@ -2097,7 +2302,7 @@ func (s *Session) deliverToRecipient(ctx context.Context, signedEmail string, re
 	)
 
 	if err != nil {
-		s.Logger.Error(fmt.Sprintf("Failed to deliver message for recipient %s: %v", recipient, err))
+		s.Logger.Error(fmt.Sprintf("Failed to deliver message for %v: %v", recipients, err))
 
 		var httpErr *poster.HTTPStatusError
 		if errors.As(err, &httpErr) {
@@ -2109,13 +2314,30 @@ func (s *Session) deliverToRecipient(ctx context.Context, signedEmail string, re
 				}
 			}
 
-			if httpErr.IsRecipientNotFound() && s.distTracker != nil && s.distTracker.recipientCacheTTL > 0 {
-				s.distTracker.CacheRecipientNotFound(recipient)
+			// A 404 or a 403 is a verdict on the request. It can be pinned on
+			// a recipient only when there was just one, as there always is
+			// unless enable_envelope_to_header is off. With several, the
+			// reply would refuse the message for all of them, including those
+			// the backend has nothing against: it falls through to the 451.
+			oneRecipient := len(recipients) == 1
+			if !oneRecipient && (httpErr.IsRecipientNotFound() || httpErr.IsRecipientBlocked()) {
+				s.Logger.Warn("Backend refused a request for several recipients; the verdict cannot be attributed to one of them, answering 451",
+					"status", httpErr.StatusCode,
+					"recipients", len(recipients))
+			}
+
+			// Cached, so the next RCPT TO for this address is refused there,
+			// for that recipient alone (Session.Rcpt).
+			if oneRecipient && httpErr.IsRecipientNotFound() && s.distTracker != nil && s.distTracker.recipientCacheTTL > 0 {
+				s.distTracker.CacheRecipientNotFound(recipients[0])
 				return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 1, 1}, Message: "Recipient not found"}
 			}
 
-			if httpErr.IsRecipientBlocked() && s.distTracker != nil && s.distTracker.recipientCacheTTL > 0 {
-				s.distTracker.CacheRecipientBlocked(recipient)
+			// A 403 refuses THIS delivery (a recipient blocking a sender). It
+			// is answered permanently but never cached: the next sender to
+			// the same recipient must get its own verdict. It does not depend
+			// on the recipient cache being enabled.
+			if oneRecipient && httpErr.IsRecipientBlocked() {
 				return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 7, 1}, Message: "Recipient blocked by destination"}
 			}
 
@@ -2131,8 +2353,10 @@ func (s *Session) deliverToRecipient(ctx context.Context, signedEmail string, re
 
 		// Any other delivery failure is treated as temporary so the sender's MTA
 		// retries rather than bouncing the message (zero message loss). Deliberate
-		// backend rejections handled above remain permanent: 413 and 422 always,
-		// 404 and 403 only with a distributed tracker and a recipient cache TTL.
+		// backend rejections handled above remain permanent: 413 and 422 always;
+		// for a request with one recipient, 403 always and 404 only with a
+		// distributed tracker and a recipient cache TTL. A 404 or 403 for a
+		// request with several recipients ends up here.
 		return &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 4, 0}, Message: "Temporary failure, please try again later"}
 	}
 
@@ -2434,7 +2658,6 @@ func (s *Session) Reset() {
 	s.from = ""
 	s.senderIdentity = ""
 	s.to = make([]string, 0)
-	s.mailData.Reset()
 	s.commandState = stateHelo // After reset, we're back to post-HELO state
 	s.isJunk = false
 	s.junkReasons = nil
@@ -2453,13 +2676,15 @@ func (s *Session) Reset() {
 	}
 }
 
-// Logout is called when the session ends.
-// It is idempotent: calling it more than once is safe and only the first call
-// performs cleanup. This is important because NewSession may call prev.Logout()
-// when a client re-issues EHLO, and go-smtp may also call Logout when the
-// connection closes. Without idempotency the second call would double-release
-// the connection tracker slot (leaking negative counts) and call
-// sessionsWg.Done() twice (causing a panic).
+// Logout is called when the session ends. go-smtp calls it once for each
+// session it installed - at QUIT or when the connection closes, at STARTTLS or
+// XCLIENT, or when a repeated greeting replaces the session (not when the
+// greeting keeps it, as NewSession arranges: greetAgain) - and once for a
+// session NewSession returned after the connection was already closed, which
+// it could not install. Nothing in Mizu calls it. It gives back the connection slot, the ActiveSessionsWg slot and
+// the active-session count, and cancels the session context.
+// It is idempotent: only the first call performs cleanup, so a second call can
+// never release the slot again or call sessionsWg.Done() twice (a panic).
 func (s *Session) Logout() error {
 	s.logoutOnce.Do(func() {
 		// Ensure connection is always released even if something panics.
@@ -2472,11 +2697,9 @@ func (s *Session) Logout() error {
 
 			// Release connection slot for DoS protection.
 			// Prefer distributed tracker for cluster-wide coordination.
-			if s.distTracker != nil {
-				s.distTracker.Release(s.remoteAddr)
-			} else if s.connTracker != nil {
-				s.connTracker.Release(s.remoteAddr)
-			}
+			// The lease, not the address, identifies the slot: if the
+			// reaper already took it, this is a no-op.
+			s.connLease.Release()
 
 			// Signal that this session has completed (for graceful shutdown).
 			if s.sessionsWg != nil {

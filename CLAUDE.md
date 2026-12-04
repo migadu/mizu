@@ -119,7 +119,55 @@ Key packages:
      once a member has been missing past `LeaderGracePeriod`, then every 10 min,
      so a peer with the wrong port or gossip key is not silent.
    - Shares connection state and rate limits across cluster nodes
-   - Message types: `MessageTypeConnectionState`, `MessageTypeRateLimit`
+   - Message types: `MessageTypeConnectionState`, `MessageTypeRateLimit`,
+     `MessageTypeAuthRateLimit`
+   - **Gossip and push/pull state are per `[[server]]` name**
+     (`Cluster.Scoped`): a message or state entry reaches only the server of
+     the same name on the receiving node, so every node must use the same
+     names for the same roles (the ansible template does). Anything for a name
+     this node does not handle, or a feature its server of that name has off,
+     is dropped, counted (`mizu_cluster_gossip_dropped_total{type,reason}`,
+     reason `unknown_scope`) and logged the first time, then at most once
+     every 10 min per type and scope while drops continue:
+     `cluster gossip for a server scope this node does not handle - dropped`
+     (push/pull state:
+     `cluster state for a server scope this node does not handle - dropped`),
+     with the scopes this node handles and a hint (gossip also names the type
+     and the sender). Tests: `TestAudit_GossipForAnUnknownScopeIsLogged`,
+     `TestAudit_StateForAnUnknownScopeIsLogged`.
+   - **Not before the servers are registered**: `NewCluster` joins the peers,
+     and the join's push/pull merges their state, before main.go has created
+     any server, so every start drops state and gossip for names that do
+     match. main.go calls `ServersRegistered()` after the server loop; until
+     then a drop is logged at Debug only and does not use up the warning. It
+     is counted as reason `starting` once `SetMetrics` has attached the
+     metrics; the join's own push/pull comes before that and is not counted.
+     A process that never calls `ServersRegistered()` is caught by the first
+     drop 5 min after `NewCluster` (`serversRegisteredDeadline`, far beyond any
+     start): it warns once,
+     `cluster: ServersRegistered was never called - treating this node's servers as registered`,
+     and the servers count as registered from then on. Tests:
+     `TestAudit_DropsWhileServersRegisterAreNotWarnedAbout`,
+     `TestAudit_UnknownScopeIsWarnedAboutOnceServersAreRegistered`,
+     `TestAudit_StartEndsAtTheDeadlineWithoutServersRegistered`.
+   - **Snapshots are ordered per sender**: the envelope names the sender
+     (`node`) and numbers snapshots (`seq`, wall-clock ns, strictly
+     increasing); a receiver drops one not newer than the last it handled from
+     that node, type and scope, so a small snapshot delayed on UDP cannot
+     overwrite a newer large one sent over TCP. Events carry no `seq` and are
+     never dropped. A drop of an older snapshot is counted as reason `stale`;
+     a repeat of the last one (memberlist retransmits routinely) is not. The
+     stream's lock is held while its handler runs, the map lock never is.
+     Numbers keep rising across a restart unless, after a restart the peers'
+     failure detection did not notice (a crash and a quick restart), the wall
+     clock reads earlier than the last number sent before it (stepped back,
+     before or across the restart, and not caught up): the peers then drop
+     its snapshots (`stale`, Debug) until its clock passes their last number
+     or they forget the node.
+     Tests: `TestAudit_OlderSnapshotArrivingLateIsDropped`,
+     `TestAudit_SnapshotsAreOrderedAndEventsAreNot`,
+     `TestAudit_NewerSnapshotWaitsWhileAnOlderOneIsHandled`,
+     `TestAudit_StaleSnapshotsAreCounted`.
 
 3. **SMTP Authentication** ([pkg/smtp/auth.go](pkg/smtp/auth.go))
    - `HTTPAuthenticator`: HTTP-based authentication for submission servers (ports 587/465)
@@ -131,12 +179,54 @@ Key packages:
    - `AuthRateLimiter` ([pkg/smtp/auth_rate_limiter.go](pkg/smtp/auth_rate_limiter.go)) blocks brute force in three tiers, configured under `[server.auth.rate_limit]`:
      - Tier 1 (IP+username), Tier 2 (IP-only), Tier 3 (subnet, [pkg/smtp/auth_subnet.go](pkg/smtp/auth_subnet.go))
      - Tier 3 catches attackers rotating through sibling IPs, which never accumulate under tiers 1-2. It triggers on **breadth** (distinct failing addresses in a subnet: `subnet_max_distinct_ips`, default 8), not volume, so a shared NAT does not qualify. IPv4 groups by /24, IPv6 counts distinct /64s inside a /48
+     - A successful login forgives only that username's own failures from
+       that IP (`forgiveIPFailures`), never the whole per-IP count: otherwise
+       one valid account launders unlimited guesses at other accounts
      - Every tier keys IPv6 by /64 (`bucketIP`), otherwise one allocation supplies 2^64 free identities
      - Refusals are 454 (temporary), an address that logged in successfully within `success_exempt_duration` (default 24h) bypasses subnet blocks, and private/loopback/`subnet_exempt` ranges are never blocked
      - Lift a subnet block with `./mizu-admin unblock-ip 203.0.113.0/24` (CIDR form); blocks and unblocks propagate over cluster gossip
 
 4. **Connection Tracking & DoS Protection** ([pkg/smtp/](pkg/smtp/))
-   - `ConnectionTracker`: Local per-IP and global connection limits
+   - `AcceptLimiter` ([pkg/smtp/accept_limiter.go](pkg/smtp/accept_limiter.go)):
+     listener wrapper that applies `max_connections` / `max_connections_per_ip`
+     to open sockets at accept, before EHLO. Everything below only starts at
+     EHLO (go-smtp calls `NewSession` from the greeting), so without it a peer
+     that never greets is uncounted. Sits under PROXY protocol and TLS; trusted
+     proxies are exempt from the per-IP count
+   - Every per-IP limit here counts the exact peer address (`canonicalIP`; a
+     4-in-6 address counts as its IPv4 address): accept limiter, both
+     trackers, and the rate limiter's IP key. **Not the /64**, unlike the auth
+     tiers: large senders run many hosts inside one /64 (Gmail's outbound
+     hosts do), and per /64 they shared one `max_connections_per_ip` and one
+     IP rate budget, so their mail was deferred. A host rotating through its
+     /64 gets a budget per address; only `max_connections` (tracker and accept
+     limiter totals) bounds how many connections it holds.
+     Tests: `TestAudit_*CountsEachIPv6Address`. During a rolling upgrade from
+     a build that keyed by /64, IPv6 counts gossiped by old and new nodes do
+     not combine (different keys) until every node runs the new build
+   - `ConnectionTracker`: Local per-IP and global connection limits. Slots are
+     `ConnLease`s held by the session: the reaper may take a slot, after which
+     the session's own release is a no-op (never release by address when a
+     lease is at hand)
+   - **One session, one lease per connection; a repeated HELO/EHLO keeps it.**
+     go-smtp v1.0.3 calls `NewSession` for a repeated greeting with the old
+     session still installed (`Conn.Session()`): returning it keeps it (go-smtp
+     calls `Reset`, not `Logout`), a different session replaces it only on
+     success (go-smtp then logs the old one out), and a refusal leaves it
+     installed with its transaction. `NewSession` returns its own `*Session`
+     (`greetAgain`): no second lease, no rate-limit charge, no DNSBL / rDNS /
+     reputation, and neither the lease's age (`max_connection_duration`) nor
+     `sessionDeadline` restarts; only the shutdown check applies, and the new
+     name is checked at MAIL FROM like a first one (before AUTH: after AUTH
+     go-smtp keeps the session without calling `NewSession`, and a name an
+     earlier MAIL FROM recorded stays). **`NewSession` must never
+     log out `c.Session()`**: the old fork did that itself before calling
+     `NewSession`, and the leftover eager logout made a refused greeting leave
+     a logged-out session in place (lease, `ActiveSessionsWg` slot and active
+     count given back, MAIL still 250). STARTTLS is the one handover: go-smtp
+     logs the session out and the EHLO after it opens a new session, with a
+     new lease and every connect-stage check again. Tests:
+     `pkg/smtp/repeated_greeting_test.go`
    - `DistributedTracker`: Cluster-wide connection tracking via gossip + S3 sync
    - `RateLimiter`: Multi-dimensional rate limiting (IP, FROM, FROM_DOMAIN, TO, TO_DOMAIN, AUTHENTICATED_USER) with optional gossip
 
@@ -379,7 +469,9 @@ Key packages:
   - **"reject"** (default for submission): Reject emails missing Date or Message-ID headers
   - **"fix"** (default for relay): Add missing headers before forwarding
   - **"none"**: Allow through without modification
-- `allow_null_sender`: Allow bounce messages with null sender `<>` (typically false for submission, true for relay)
+- The null sender `<>` is accepted on relay servers (bounces need it) unless
+  `junk.reject_null_sender` is set. On submission it goes through `allowed_from`
+  like any sender, which refuses it. There is no separate setting
 
 **Injected Headers Configuration:**
 - Per-server `[[server]]` toggles for the X-Mizu-* headers added before
@@ -392,6 +484,25 @@ Key packages:
   - `enable_junk_header`: `X-Mizu-Junk` — governs only this header;
     `junk.apply_action` adds its own marker (e.g. `X-Spam`) independently, and
     rspamd's forwarded `add_headers` (X-Migadu-*) bypass these toggles entirely
+  - `enable_envelope_to_header` decides who stamps `X-Envelope-To`, and with
+    it the shape of delivery (`deliverSynchronous`). On (default): Mizu stamps
+    it, which needs a copy per recipient, so one POST per recipient - works
+    with any backend. Off: ONE POST for the whole message with every recipient
+    in `X-Mail-To` (comma-separated), all-or-nothing as far as the sender can
+    tell; only for a backend that splits `X-Mail-To` and stamps the header
+    itself (mailqueuer does, at delivery). A 404 or 403 answering a POST with
+    several recipients names none of them, so it is a temporary `451 4.4.0`,
+    not a 550 that bounces the message for all of them; only a POST with one
+    recipient - every POST in the default mode - gets the permanent reply
+    (`deliverRequest`; `TestAudit_Delivery404IsCachedOnlyForASingleRecipient`,
+    `TestAudit_Delivery403ForSeveralRecipientsIsTemporary`,
+    `TestAudit_PerRecipientDelivery404Or403IsPermanent`). A sender-supplied
+    `X-Envelope-To` is stripped either way
+  - Any `X-Mizu-*` header the sender supplied is stripped first
+    (`stripHeaderPrefix` in `InjectMizuHeaders`), whatever the toggles:
+    otherwise, with `enable_auth_results_header` off, mailqueuer would record a
+    forged verdict as Mizu's. Contract modeled in mailqueuer's
+    `spec/Mailqueuer/Auth.lean`
 - Replaced the former all-or-nothing `disable_mizu_headers` (forward-only, no
   fallback). Unknown/stale config keys produce a startup stderr warning
   (`warnUndecodedKeys` in [pkg/config/loader.go](pkg/config/loader.go))
@@ -514,6 +625,12 @@ Key packages:
   - `auth_session.go` checks the error **first**, so an implementation that
     signals a rejection with an error can only ever be too lenient, never too
     harsh.
+  - A wrong password is returned as an error wrapping `ErrCredentialRejected`
+    ([pkg/smtp/auth.go](pkg/smtp/auth.go)). The reply is still 454, but that
+    sentinel is what makes `auth_session.go` record the attempt with the
+    `AuthRateLimiter`; a plain error (backend failure, 403) is never counted.
+    Drop the sentinel and password guessing against existing accounts becomes
+    unlimited again.
   - Known trade-off: 535 vs 454 is a mailbox-enumeration oracle on the
     submission port, accepted so clients can distinguish "no such address" from
     "server down". The `AuthRateLimiter` tiers bound the probing.
@@ -576,6 +693,12 @@ Key packages:
     signature.
   - With an empty `allowed_from`, the fallback compares MAIL FROM against the
     **identity**, never the raw login — a suffixed login is not an address.
+- MAIL FROM is authorized as the exact envelope address
+  (`normalizeEnvelopeSender`, `isPlainEnvelopeAddress`): never run
+  `extractEmail` on an envelope path, and addresses with `<`, `>` or more than
+  one `@` are refused. go-smtp unquotes `"<a@x>"@victim` into `<a@x>@victim`.
+- The credentials cache and the limiter key on the lowercased login; a cache
+  miss in `ResolveSender` refetches instead of rejecting.
 - Password verification happens **locally** (never send passwords over network)
 - Supports multiple password hashes per user (tries all until one matches)
 - URL supports `$email` and `$ip` placeholders for interpolation
@@ -619,11 +742,25 @@ Key packages:
   - Skipped in `--local` mode, which delivers nowhere (`me@localhost`).
     MAIL FROM is not checked.
   - **Backstop: a 422 at delivery is `553 5.1.3`** (`IsInvalidRecipient`,
-    `deliverToRecipient`), not the catch-all 451, so an ingest rule the RCPT
+    `deliverRequest`), not the catch-all 451, so an ingest rule the RCPT
     check does not mirror cannot start the retry loop again. Not gated on the
-    recipient cache, unlike 404/403. The DATA reply covers the whole message,
-    so a 422 for a later recipient bounces a message the earlier ones already
-    received; the RCPT check is what keeps this path unreachable.
+    recipient cache, unlike a 404, nor on the number of recipients, unlike a
+    404 or 403. The DATA reply covers the whole message, so a 422 for a later
+    recipient bounces a message the earlier ones already received; the RCPT
+    check is what keeps this path unreachable.
+- **A recipient in the delivery recipient cache is refused at RCPT TO** with
+  `550 5.1.1`, for that recipient alone (`Session.Rcpt`). The cache is the
+  distributed tracker's (`distributed.enabled`, `recipient_cache_ttl_seconds`):
+  addresses a one-recipient delivery POST got a 404 for, gossiped.
+  - An address this API accepts is not looked up. Its entry is cleared, but
+    only on this node: a peer still holding it can gossip it straight back.
+  - The cache is read nowhere else. It used to be read again at delivery, so
+    an entry gossiped back between RCPT and DATA refused the message, with the
+    one DATA reply, for every recipient.
+  - Tests: `TestAudit_CachedUnknownRecipientIsRefusedAtRcpt`,
+    `TestAudit_RecipientCacheIsNotReadAtDelivery`,
+    `TestAudit_ValidatedRecipientIsNotRefusedByTheRecipientCache`,
+    `TestAudit_ValidatedRecipientIsNotRefusedByAnEntryGossipedBack`.
 
 **DNS Checks Configuration:**
 - `[server.dns_checks]` section controls connection-time DNS validation
@@ -734,7 +871,11 @@ telnet localhost 25
 - Multi-dimensional: Can combine keys (IP, FROM, FROM_DOMAIN, TO, TO_DOMAIN, AUTHENTICATED_USER)
 - Sliding window algorithm
 - Gossip-based cluster-wide enforcement (optional)
-- Whitelist support: IPs, domains, and senders can be exempted from ALL rate limit dimensions
+- Whitelist support: IPs are exempted from ALL rate limit dimensions. Sender
+  domains/addresses are exempted from all dimensions only on an authenticated
+  session (MAIL FROM verified via `allowed_from`); unauthenticated, MAIL FROM is
+  whatever the client typed, so a match lifts only the FROM / FROM_DOMAIN
+  dimensions. To let a relay peer past IP limits, whitelist its IPs
   - `whitelisted_ips`: IPs/CIDRs bypass rate limits (e.g., ["1.2.3.4", "10.0.0.0/8"])
   - `whitelisted_domains`: Entire sender domains bypass rate limits (e.g., ["trusted.com"])
   - `whitelisted_senders`: Specific sender addresses bypass rate limits (e.g., ["admin@example.com"])
@@ -745,6 +886,35 @@ telnet localhost 25
     automatically when the file changes on disk (`whitelist_reload_interval_seconds`, default 10).
     A missing/unreadable file logs a warning and is treated as empty until it appears.
     Implementation: [pkg/smtp/rate_limit_whitelist.go](pkg/smtp/rate_limit_whitelist.go) (atomic snapshot swap, lock-free read path)
+- Each dimension is checked and charged at exactly one SMTP stage, the one its
+  `unit` names (`RateLimitDimension.EffectiveUnit` in [pkg/config/types.go](pkg/config/types.go),
+  `stageForUnit` in [pkg/smtp/rate_limiter.go](pkg/smtp/rate_limiter.go)):
+  `connections` (charged in `NewSession` when a greeting opens a session: a
+  connection's first HELO/EHLO and the one after STARTTLS, so a STARTTLS
+  connection costs 2; a repeated greeting keeps its session and costs nothing,
+  before AUTH or after; the charge is made when the greeting passes the rate
+  limit, so one refused later in `NewSession` by the connection limit, rDNS or
+  reputation still counts; keys must all be IP), `messages` (per MAIL FROM; no
+  TO / TO_DOMAIN key), `recipients` (per RCPT
+  TO; any keys). Omitted, the unit is `recipients` when a key is TO or
+  TO_DOMAIN and `messages` otherwise: **an IP-only dimension counts messages,
+  not connections** (it counted greetings before, so one connection could send
+  unlimited mail under it). It does not limit connection rate: a connection
+  that never gets a MAIL FROM to the rate-limit check costs nothing, and an
+  over-limit IP is refused at MAIL FROM, after `NewSession`'s DNSBL / rDNS and
+  MAIL FROM's sender validation, SPF and MX lookups. A connection throttle,
+  refused at EHLO before any of those, is a dimension of its own with
+  `unit = "connections"`. Validation refuses an unknown unit, a key not yet
+  known at the unit's stage, a name used twice (case-insensitive: windows are
+  kept under the name) and a negative `window_seconds` (0 or omitted = 60,
+  `EffectiveWindowSeconds`). A check that is refused charges nothing (all
+  dimensions are checked before any is incremented). Every refusal, whatever
+  the stage (a refused greeting, MAIL FROM or RCPT TO), counts once in
+  `SMTPMessagesRejected` (`mizu_smtp_messages_rejected_total`) with reason
+  `rate_limit`. Tests:
+  `pkg/smtp/rate_limit_unit_test.go`, `pkg/config/rate_limit_unit_test.go`,
+  and `TestAudit_ConnectionsUnitIsChargedPerSessionNotPerGreeting` (repeated
+  greetings and STARTTLS on the wire)
 - Configured via `smtp.rate_limit.dimensions` array
 
 ## Workflow Orchestration
@@ -870,10 +1040,15 @@ deliveryCfg := serverCfg.Delivery
 - Module path: `migadu/mizu`
 - Go version: 1.25.0
 - Key dependencies:
-  - `emersion/go-smtp` - SMTP protocol implementation, replaced with the
-    `github.com/migadu/go-smtp` fork in go.mod (relay-specific behavior:
-    no line-length limit during DATA, session re-creation on re-EHLO,
-    STARTTLS hardening)
+  - `github.com/migadu/go-smtp` - SMTP protocol implementation, a hard
+    fork of `emersion/go-smtp` under its own module path since v1.0.0:
+    imported as `github.com/migadu/go-smtp` and required by tag, with no
+    `replace` (relay-specific behavior: no line-length limit during DATA,
+    a repeated EHLO may keep its session (see Connection Tracking), STARTTLS
+    hardening). Pin a tag that
+    exists on the fork: a `replace` to a tag later deleted from GitHub
+    builds only where proxy.golang.org still has it cached, and not at all
+    with `GOPRIVATE=github.com/migadu/*`.
   - `emersion/go-message` - message parsing, replaced with the
     `github.com/migadu/go-message` fork in go.mod (currently identical to
     upstream; pinned for org ownership). Note: `go get -u` does not update

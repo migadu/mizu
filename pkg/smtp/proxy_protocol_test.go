@@ -10,7 +10,7 @@ import (
 	"migadu/mizu/pkg/config"
 	"migadu/mizu/pkg/logging"
 
-	gosmtp "github.com/emersion/go-smtp"
+	gosmtp "github.com/migadu/go-smtp"
 	proxyproto "github.com/pires/go-proxyproto"
 )
 

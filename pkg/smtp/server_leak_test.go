@@ -9,7 +9,7 @@ import (
 	"migadu/mizu/pkg/config"
 	"migadu/mizu/pkg/logging"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 func TestConnectionLeak_Integration(t *testing.T) {

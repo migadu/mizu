@@ -3,7 +3,7 @@ package main
 import (
 	"testing"
 
-	gosmtp "github.com/emersion/go-smtp"
+	gosmtp "github.com/migadu/go-smtp"
 
 	"migadu/mizu/pkg/config"
 )

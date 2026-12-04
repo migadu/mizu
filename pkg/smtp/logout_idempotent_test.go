@@ -13,10 +13,9 @@ import (
 )
 
 // TestLogout_Idempotent verifies that calling Logout multiple times is safe.
-// This is critical because NewSession calls prev.Logout() when a client
-// re-issues EHLO, and go-smtp may also call Logout when the connection closes.
-// Without idempotency the second call would double-release the tracker slot
-// (leaking negative counts) and call sessionsWg.Done() twice (WaitGroup panic).
+// go-smtp calls it once per session, but a second call must still be a no-op:
+// otherwise it would double-release the tracker slot (leaking negative counts)
+// and call sessionsWg.Done() twice (WaitGroup panic).
 func TestLogout_Idempotent(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	tracker := NewConnectionTracker(100, 10, 0, nil)
@@ -26,8 +25,9 @@ func TestLogout_Idempotent(t *testing.T) {
 	remoteAddr := "192.168.1.1"
 
 	// Acquire a connection slot (like NewSession does)
-	if err := tracker.TryAcquire(remoteAddr); err != nil {
-		t.Fatalf("TryAcquire failed: %v", err)
+	lease1, err := tracker.Acquire(remoteAddr)
+	if err != nil {
+		t.Fatalf("Acquire failed: %v", err)
 	}
 	wg.Add(1)
 	sessionCount.Add(1)
@@ -35,6 +35,7 @@ func TestLogout_Idempotent(t *testing.T) {
 	session := &Session{
 		remoteAddr:   remoteAddr,
 		connTracker:  tracker,
+		connLease:    lease1,
 		sessionsWg:   &wg,
 		sessionCount: &sessionCount,
 		Logger:       logger,
@@ -107,8 +108,9 @@ func TestLogout_Idempotent_WithDistributedTracker(t *testing.T) {
 	remoteAddr := "10.0.0.1"
 
 	// Acquire via distributed tracker
-	if err := distTracker.TryAcquire(remoteAddr); err != nil {
-		t.Fatalf("TryAcquire failed: %v", err)
+	lease2, err := distTracker.Acquire(remoteAddr)
+	if err != nil {
+		t.Fatalf("Acquire failed: %v", err)
 	}
 	wg.Add(1)
 	sessionCount.Add(1)
@@ -116,6 +118,7 @@ func TestLogout_Idempotent_WithDistributedTracker(t *testing.T) {
 	session := &Session{
 		remoteAddr:   remoteAddr,
 		distTracker:  distTracker,
+		connLease:    lease2,
 		sessionsWg:   &wg,
 		sessionCount: &sessionCount,
 		Logger:       logger,
@@ -158,12 +161,14 @@ func TestLogout_Idempotent_WithDistributedTracker(t *testing.T) {
 	}
 }
 
-// TestLogout_SimulateReEHLO simulates the exact scenario that caused the
-// connection leak: a client sends EHLO twice on the same connection (e.g.
-// after STARTTLS). NewSession calls prev.Logout() on the old session and
-// creates a new session. When the connection closes, Logout is called on
-// the new session. The old session's Logout must not run twice.
-func TestLogout_SimulateReEHLO(t *testing.T) {
+// TestLogout_SimulateSTARTTLS simulates a connection going through two
+// sessions: at STARTTLS go-smtp logs session A out, and the EHLO that must
+// follow creates session B. When the connection closes, Logout is called on
+// B. A second Logout of A must change nothing. (A repeated EHLO without
+// STARTTLS keeps its session and logs nothing out; see
+// TestAudit_RepeatedGreetingKeepsTheSession. The old go-smtp fork logged out
+// and replaced the session there too, which this test used to simulate.)
+func TestLogout_SimulateSTARTTLS(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	tracker := NewConnectionTracker(100, 10, 0, nil)
 	var wg sync.WaitGroup
@@ -172,8 +177,9 @@ func TestLogout_SimulateReEHLO(t *testing.T) {
 	remoteAddr := "172.16.0.1"
 
 	// --- First EHLO: create session A ---
-	if err := tracker.TryAcquire(remoteAddr); err != nil {
-		t.Fatalf("TryAcquire for session A failed: %v", err)
+	lease3, err := tracker.Acquire(remoteAddr)
+	if err != nil {
+		t.Fatalf("Acquire for session A failed: %v", err)
 	}
 	wg.Add(1)
 	sessionCount.Add(1)
@@ -181,6 +187,7 @@ func TestLogout_SimulateReEHLO(t *testing.T) {
 	sessionA := &Session{
 		remoteAddr:   remoteAddr,
 		connTracker:  tracker,
+		connLease:    lease3,
 		sessionsWg:   &wg,
 		sessionCount: &sessionCount,
 		Logger:       logger,
@@ -196,8 +203,7 @@ func TestLogout_SimulateReEHLO(t *testing.T) {
 		t.Fatalf("Expected 1 connection after session A, got %d", total)
 	}
 
-	// --- Second EHLO: NewSession calls prev.Logout() then creates session B ---
-	// This is what NewSession does: prev.Logout()
+	// --- STARTTLS: go-smtp logs session A out ---
 	sessionA.Logout()
 
 	// Verify: session A released its slot
@@ -206,9 +212,10 @@ func TestLogout_SimulateReEHLO(t *testing.T) {
 		t.Fatalf("Expected 0 connections after session A logout, got %d", total)
 	}
 
-	// NewSession acquires a new slot for session B
-	if err := tracker.TryAcquire(remoteAddr); err != nil {
-		t.Fatalf("TryAcquire for session B failed: %v", err)
+	// --- The EHLO after STARTTLS: NewSession creates session B with a slot of its own ---
+	lease4, err := tracker.Acquire(remoteAddr)
+	if err != nil {
+		t.Fatalf("Acquire for session B failed: %v", err)
 	}
 	wg.Add(1)
 	sessionCount.Add(1)
@@ -216,6 +223,7 @@ func TestLogout_SimulateReEHLO(t *testing.T) {
 	sessionB := &Session{
 		remoteAddr:   remoteAddr,
 		connTracker:  tracker,
+		connLease:    lease4,
 		sessionsWg:   &wg,
 		sessionCount: &sessionCount,
 		Logger:       logger,
@@ -245,7 +253,7 @@ func TestLogout_SimulateReEHLO(t *testing.T) {
 		t.Errorf("Expected sessionCount=0 after session B logout, got %d", count)
 	}
 
-	// --- Edge case: go-smtp might also call Logout on session A again ---
+	// --- A second Logout of session A (go-smtp makes none) ---
 	// With sync.Once this is a safe no-op
 	sessionA.Logout()
 
@@ -265,9 +273,9 @@ func TestLogout_SimulateReEHLO(t *testing.T) {
 	}()
 	select {
 	case <-done:
-		t.Log("✓ Re-EHLO scenario: no connection leak, no double-release, no WaitGroup panic")
+		t.Log("✓ STARTTLS scenario: no connection leak, no double-release, no WaitGroup panic")
 	case <-time.After(100 * time.Millisecond):
-		t.Fatal("❌ WaitGroup hung in re-EHLO scenario")
+		t.Fatal("❌ WaitGroup hung in STARTTLS scenario")
 	}
 }
 
@@ -280,8 +288,9 @@ func TestLogout_ConcurrentCalls(t *testing.T) {
 
 	remoteAddr := "10.0.0.5"
 
-	if err := tracker.TryAcquire(remoteAddr); err != nil {
-		t.Fatalf("TryAcquire failed: %v", err)
+	lease5, err := tracker.Acquire(remoteAddr)
+	if err != nil {
+		t.Fatalf("Acquire failed: %v", err)
 	}
 	wg.Add(1)
 	sessionCount.Add(1)
@@ -289,6 +298,7 @@ func TestLogout_ConcurrentCalls(t *testing.T) {
 	session := &Session{
 		remoteAddr:   remoteAddr,
 		connTracker:  tracker,
+		connLease:    lease5,
 		sessionsWg:   &wg,
 		sessionCount: &sessionCount,
 		Logger:       logger,

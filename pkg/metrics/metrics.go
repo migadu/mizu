@@ -58,6 +58,7 @@ type Metrics struct {
 	ClusterMembers        prometheus.Gauge
 	ClusterLeader         *prometheus.GaugeVec
 	ClusterGossipMessages *prometheus.CounterVec
+	ClusterGossipDropped  *prometheus.CounterVec // Labels: type (message type, or "state"), reason
 
 	// Recipient cache metrics
 	RecipientCacheHits   *prometheus.CounterVec
@@ -316,6 +317,12 @@ func New(namespace string) *Metrics {
 			Name:      "gossip_messages_total",
 			Help:      "Total number of gossip messages sent/received",
 		}, []string{"type", "direction"}),
+		ClusterGossipDropped: promauto.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace,
+			Subsystem: "cluster",
+			Name:      "gossip_dropped_total",
+			Help:      "Gossip messages and push/pull state entries from peers that were dropped, by message type (\"state\" for push/pull state) and reason (unknown_scope: no server on this node handles that [[server]] name; starting: dropped before this node's servers had registered, normal while it starts; stale: a snapshot older than one already handled from the same sender, type and scope, overtaken on the way or from a sender whose clock went back)",
+		}, []string{"type", "reason"}),
 
 		// Recipient cache metrics
 		RecipientCacheHits: promauto.NewCounterVec(prometheus.CounterOpts{

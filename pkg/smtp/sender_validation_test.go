@@ -14,7 +14,7 @@ import (
 	"migadu/mizu/pkg/poster"
 	"migadu/mizu/pkg/stats"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // mockSenderValidator implements SenderValidator for testing

@@ -40,6 +40,15 @@
 // Messages are broadcast to all peers and merged using vector clocks
 // to handle concurrent updates correctly.
 //
+// A message carries the [[server]] scope it was sent under and reaches only
+// the server of that name on the receiving node; one for a scope the node does
+// not handle is dropped, logged and counted. NewCluster joins the peers before
+// the process has created its servers, so such drops are expected until it
+// calls ServersRegistered (a process that never does is warned about once,
+// five minutes in), and are logged at Debug only. A snapshot also carries its
+// sender's name and a sequence number, and a receiver drops one no newer than
+// the last it handled from that sender, type and scope.
+//
 // # Leader Election
 //
 // The package includes simple leader election for coordinating tasks
@@ -139,6 +148,7 @@
 //	mizu_cluster_members_total: Current number of cluster members
 //	mizu_cluster_leader{node}: Whether this node is the leader (0 or 1)
 //	mizu_cluster_gossip_messages_total{type,direction}: Gossip message counts
+//	mizu_cluster_gossip_dropped_total{type,reason}: Gossip and push/pull state dropped: unknown_scope, starting before ServersRegistered, or stale (a snapshot older than one already handled)
 //
 // # Example Usage
 //

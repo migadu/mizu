@@ -103,6 +103,21 @@ type ServerConfig struct {
 	EnableAuthResultsHeader *bool `toml:"enable_auth_results_header"` // X-Mizu-Authentication-Results (default: true)
 	EnableJunkHeader        *bool `toml:"enable_junk_header"`         // X-Mizu-Junk (default: true). Governs only this header: junk.apply_action adds its own junk marker (e.g. X-Spam) independently
 
+	// EnableEnvelopeToHeader decides who stamps X-Envelope-To, and with it the
+	// shape of the delivery (default: true).
+	//
+	//   true:  Mizu stamps it. That needs a copy of the message per
+	//          recipient, so delivery is one POST per recipient. Works with
+	//          any backend.
+	//   false: the backend stamps it. The message is handed over in ONE POST
+	//          with every recipient in X-Mail-To (comma-separated), which is
+	//          all-or-nothing as far as the sending MTA can tell. Only for a
+	//          backend that splits X-Mail-To and adds the header itself
+	//          (mailqueuer does).
+	//
+	// A sender-supplied X-Envelope-To is stripped either way.
+	EnableEnvelopeToHeader *bool `toml:"enable_envelope_to_header"`
+
 	// === Privacy ===
 	// StripClientIdentity omits the "from <HELO> (<client IP>)" clause from the
 	// Received header this server stamps, so the submitting client's machine name
@@ -152,6 +167,7 @@ type HeaderToggles struct {
 	TraceID     bool // X-Mizu-Trace-ID
 	AuthResults bool // X-Mizu-Authentication-Results
 	Junk        bool // X-Mizu-Junk
+	EnvelopeTo  bool // X-Envelope-To, and one POST per recipient (see ServerConfig.EnableEnvelopeToHeader)
 }
 
 // HeaderToggles resolves the per-header enable flags (nil = true).
@@ -160,6 +176,7 @@ func (s *ServerConfig) HeaderToggles() HeaderToggles {
 		TraceID:     s.EnableTraceIDHeader == nil || *s.EnableTraceIDHeader,
 		AuthResults: s.EnableAuthResultsHeader == nil || *s.EnableAuthResultsHeader,
 		Junk:        s.EnableJunkHeader == nil || *s.EnableJunkHeader,
+		EnvelopeTo:  s.EnableEnvelopeToHeader == nil || *s.EnableEnvelopeToHeader,
 	}
 }
 
@@ -173,7 +190,6 @@ type ServerLimitsConfig struct {
 
 // ServerValidationConfig holds message validation settings (applies to both relay and submission)
 type ServerValidationConfig struct {
-	AllowNullSender      bool   `toml:"allow_null_sender"`      // Allow bounce messages with null sender (<>) - typically true for relay, false for submission
 	MissingHeadersAction string `toml:"missing_headers_action"` // Action for missing Message-ID/Date headers: "reject", "fix", "none" (default: "reject" for submission, "fix" for relay)
 	LoopDetection        *bool  `toml:"loop_detection"`         // Enable mail loop detection by checking Received headers (default: true, set to false to disable)
 	MaxHops              int    `toml:"max_hops"`               // Maximum number of hops (Received headers) before rejecting (default: 30, RFC 5321 recommends 100)
@@ -495,8 +511,8 @@ func (s *ServerConfig) ApplyDefaults(defaults DefaultsConfig) {
 		s.LegacyAuthCap = &trueVal
 	}
 
-	// X-Mizu-* header toggles default to true (pointers detect unset)
-	for _, p := range []**bool{&s.EnableTraceIDHeader, &s.EnableAuthResultsHeader, &s.EnableJunkHeader} {
+	// Header toggles default to true (pointers detect unset)
+	for _, p := range []**bool{&s.EnableTraceIDHeader, &s.EnableAuthResultsHeader, &s.EnableJunkHeader, &s.EnableEnvelopeToHeader} {
 		if *p == nil {
 			trueVal := true
 			*p = &trueVal
@@ -536,7 +552,10 @@ type RateLimitConfig struct {
 	Enabled               bool `toml:"enabled"`                 // Enable rate limiting (default: true)
 	GossipEnabled         bool `toml:"gossip_enabled"`          // Share rate limit state across cluster via gossip (default: false)
 	GossipIntervalSeconds int  `toml:"gossip_interval_seconds"` // How often to gossip rate limit data in seconds (default: 5)
-	// Whitelist entries below are exempt from ALL rate limit dimensions. Each
+	// Whitelisted IPs are exempt from ALL rate limit dimensions. Whitelisted
+	// sender domains/addresses are exempt from all dimensions on an
+	// authenticated session, and only from the FROM / FROM_DOMAIN dimensions
+	// otherwise (an unauthenticated MAIL FROM is unverified). Each
 	// kind accepts an inline array and/or an external file (one entry per line,
 	// blank lines and '#' comments ignored); the effective set is the union of
 	// both. Files are re-read automatically when they change on disk.
@@ -552,10 +571,71 @@ type RateLimitConfig struct {
 
 // RateLimitDimension defines a single rate limit dimension with configurable key combination
 type RateLimitDimension struct {
-	Name          string   `toml:"name"`           // Human-readable name for this dimension
-	Keys          []string `toml:"keys"`           // Dimension keys to combine (IP, FROM, FROM_DOMAIN, TO, TO_DOMAIN)
-	Limit         int      `toml:"limit"`          // Max connections/emails per window (0 = unlimited)
-	WindowSeconds int      `toml:"window_seconds"` // Time window for rate limiting in seconds (default: 60)
+	Name          string   `toml:"name"`           // Human-readable name for this dimension, unique (case-insensitive): its counts are kept under it
+	Keys          []string `toml:"keys"`           // Dimension keys to combine (IP, FROM, FROM_DOMAIN, TO, TO_DOMAIN, AUTHENTICATED_USER)
+	Limit         int      `toml:"limit"`          // Max units (see Unit) per window (0 = unlimited)
+	WindowSeconds int      `toml:"window_seconds"` // Time window for rate limiting in seconds (0 or omitted = 60, see EffectiveWindowSeconds)
+	// Unit is what one charge against Limit counts: "connections",
+	// "messages" or "recipients" (case-insensitive; see the RateLimitUnit
+	// constants). Omitted, it is "recipients" when a key is TO or TO_DOMAIN
+	// and "messages" otherwise (EffectiveUnit).
+	Unit string `toml:"unit"`
+}
+
+// What a rate-limit dimension counts, and so the SMTP stage it is checked and
+// charged at. A key that is not known yet at that stage would leave the
+// dimension without a key there, so validation refuses it.
+const (
+	// RateLimitUnitConnections counts sessions, charged when a greeting opens
+	// one. Only the peer address is known then: keys must all be IP.
+	RateLimitUnitConnections = "connections"
+	// RateLimitUnitMessages counts mail transactions, charged at MAIL FROM.
+	// The recipient is not known yet: no TO or TO_DOMAIN key.
+	RateLimitUnitMessages = "messages"
+	// RateLimitUnitRecipients counts recipients, charged at each RCPT TO.
+	// Every key is known by then.
+	RateLimitUnitRecipients = "recipients"
+)
+
+// EffectiveUnit returns what the dimension's limit counts: Unit lower-cased,
+// or, when Unit is empty, "recipients" if a key is TO or TO_DOMAIN (those are
+// only known per RCPT) and "messages" otherwise. An IP-only dimension
+// therefore counts messages unless it says unit = "connections". This is the
+// one place the default is decided.
+func (d RateLimitDimension) EffectiveUnit() string {
+	if d.Unit != "" {
+		return strings.ToLower(d.Unit)
+	}
+	if d.hasRecipientKey() {
+		return RateLimitUnitRecipients
+	}
+	return RateLimitUnitMessages
+}
+
+// DefaultRateLimitWindowSeconds is the window of a rate-limit dimension that
+// leaves window_seconds out (or sets it to 0).
+const DefaultRateLimitWindowSeconds = 60
+
+// EffectiveWindowSeconds returns the dimension's window in seconds:
+// WindowSeconds, or DefaultRateLimitWindowSeconds when it is not positive. A
+// zero window would restart at every check, so the dimension would never limit
+// anything; validation refuses a negative one.
+func (d RateLimitDimension) EffectiveWindowSeconds() int {
+	if d.WindowSeconds <= 0 {
+		return DefaultRateLimitWindowSeconds
+	}
+	return d.WindowSeconds
+}
+
+// hasRecipientKey reports whether any key is TO or TO_DOMAIN.
+func (d RateLimitDimension) hasRecipientKey() bool {
+	for _, key := range d.Keys {
+		switch strings.ToUpper(key) {
+		case "TO", "TO_DOMAIN":
+			return true
+		}
+	}
+	return false
 }
 
 // DNSConfig holds DNS resolver configuration (global for all DNS operations)
@@ -613,7 +693,7 @@ type DistributedLimitsConfig struct {
 	GlobalMaxPerIP           int  `toml:"global_max_per_ip"`           // Global max connections per IP across cluster (0 = use local limit only)
 	GossipIntervalSeconds    int  `toml:"gossip_interval_seconds"`     // How often to broadcast in seconds (default: 5)
 	S3SyncIntervalSeconds    int  `toml:"s3_sync_interval_seconds"`    // How often to sync with S3 in seconds (default: 30)
-	RecipientCacheTTLSeconds int  `toml:"recipient_cache_ttl_seconds"` // How long to cache recipient validation results in seconds (default: 900 = 15m)
+	RecipientCacheTTLSeconds int  `toml:"recipient_cache_ttl_seconds"` // How long a delivery 404 is cached against its recipient in seconds; required (>= 60) when distributed is enabled, no default (the example config uses 900 = 15m)
 }
 
 // StorageConfig holds configuration for object storage (S3 or filesystem)
