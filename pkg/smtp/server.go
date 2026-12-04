@@ -298,7 +298,7 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 	sessionCreated := false
 
 	// Check rate limit (prevent rapid connection attempts)
-	// Connect stage: charges the dimensions keyed on the peer address alone.
+	// Connect stage: charges the dimensions whose unit is "connections".
 	if be.RateLimiter != nil {
 		sessionCtx := SessionContext{
 			RemoteAddr: remoteAddr,
@@ -1459,8 +1459,9 @@ func (s *Session) Mail(ctx context.Context, from string, opts *smtp.MailOptions)
 	s.from = from
 	s.commandState = stateMail
 
-	// Mail stage: charges the dimensions keyed on the sender or the login
-	// (with or without IP), once per message.
+	// Mail stage: charges the dimensions whose unit is "messages" (by default
+	// every one without a TO or TO_DOMAIN key, IP alone included), once per
+	// message.
 	if s.rateLimiter != nil {
 		sessionCtx := SessionContext{
 			RemoteAddr:        s.remoteAddr,
@@ -1470,6 +1471,9 @@ func (s *Session) Mail(ctx context.Context, from string, opts *smtp.MailOptions)
 		}
 		if err := s.rateLimiter.CheckRateLimit(sessionCtx); err != nil {
 			s.Logger.Warn("Rate limit exceeded for sender", "from", from, "error", err)
+			if s.metrics != nil {
+				s.metrics.SMTPMessagesRejected.WithLabelValues(s.serverName(), s.serverType(), "rate_limit").Inc()
+			}
 			return &smtp.SMTPError{
 				Code:         421,
 				EnhancedCode: smtp.EnhancedCode{4, 3, 2},
@@ -1558,8 +1562,8 @@ func (s *Session) Rcpt(ctx context.Context, to string, opts *smtp.RcptOptions) e
 
 	s.commandState = stateRcpt
 
-	// Check rate limits now that we have TO information
-	// This allows TO, TO_DOMAIN, FROM+TO, AUTHENTICATED_USER, and other recipient-based combination checks
+	// Rcpt stage: charges the dimensions whose unit is "recipients" (by
+	// default every one with a TO or TO_DOMAIN key), once per recipient.
 	if s.rateLimiter != nil {
 		// Evaluate the recipient being added, and only that one. The TO and
 		// TO_DOMAIN keys are built from SessionContext.To[0]; passing the whole
@@ -1574,6 +1578,9 @@ func (s *Session) Rcpt(ctx context.Context, to string, opts *smtp.RcptOptions) e
 		}
 		if err := s.rateLimiter.CheckRateLimit(sessionCtx); err != nil {
 			s.Logger.Warn("Rate limit exceeded for recipient", "to", to, "error", err)
+			if s.metrics != nil {
+				s.metrics.SMTPMessagesRejected.WithLabelValues(s.serverName(), s.serverType(), "rate_limit").Inc()
+			}
 			return &smtp.SMTPError{
 				Code:         421,
 				EnhancedCode: smtp.EnhancedCode{4, 3, 2},

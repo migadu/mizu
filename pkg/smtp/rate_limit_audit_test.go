@@ -130,15 +130,29 @@ func TestAudit_ForgedWhitelistedSenderDoesNotBypassIPLimit(t *testing.T) {
 			Enabled:            true,
 			WhitelistedDomains: []string{"trusted.example"},
 			Dimensions: []config.RateLimitDimension{
+				{Name: "per-ip", Keys: []string{"IP"}, Limit: 2, WindowSeconds: 60},
 				{Name: "per-to", Keys: []string{"TO"}, Limit: 3, WindowSeconds: 60},
 				{Name: "per-sender-domain", Keys: []string{"FROM_DOMAIN"}, Limit: 2, WindowSeconds: 60},
 			},
 		}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	}
 
-	// (A pure IP dimension is charged at connect, before any MAIL FROM exists,
-	// so it cannot be lifted by one; the recipient limit is the one a forged
-	// sender could still have reached.)
+	// An IP dimension counts messages unless told otherwise (PR #29 review,
+	// F4), so it is checked at MAIL FROM, next to the forged sender.
+	t.Run("unauthenticated: IP limit still applies", func(t *testing.T) {
+		rl := newLimiter()
+		defer rl.Shutdown()
+		blocked := 0
+		for i := 0; i < 10; i++ {
+			if err := rl.CheckRateLimit(SessionContext{RemoteAddr: "203.0.113.9", From: "ceo@trusted.example", Stage: StageMail}); err != nil {
+				blocked++
+			}
+		}
+		if blocked != 8 {
+			t.Fatalf("10 messages at an IP limit of 2 with a forged whitelisted sender: %d refused, want 8", blocked)
+		}
+	})
+
 	t.Run("unauthenticated: recipient limit still applies", func(t *testing.T) {
 		rl := newLimiter()
 		defer rl.Shutdown()

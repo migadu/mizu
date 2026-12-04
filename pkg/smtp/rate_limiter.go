@@ -34,7 +34,8 @@ type RateLimiterCluster interface {
 const maxGossipCount = 1_000_000
 
 // RateLimiter implements a multi-dimensional sliding window rate limiter with memberlist gossip sync.
-// It tracks connection attempts across multiple configurable dimensions (e.g., IP, FROM, TO, combinations).
+// It counts connections, messages or recipients (each dimension's unit) across multiple
+// configurable dimensions (e.g., IP, FROM, TO, combinations).
 type RateLimiter struct {
 	mu             sync.RWMutex
 	enabled        bool
@@ -59,15 +60,16 @@ type RateLimiter struct {
 type dimensionTracker struct {
 	name   string         // Human-readable name (e.g., "per_ip", "per_sender")
 	keys   []string       // Dimension keys to combine (e.g., ["IP"], ["FROM"], ["IP", "FROM"])
-	limit  int            // Max connections per window
+	limit  int            // Max units (connections, messages or recipients, per the dimension's unit) per window
 	window time.Duration  // Time window for rate limiting
 	stage  RateLimitStage // The one stage this dimension is checked and charged at
 }
 
-// connectionWindow tracks connection attempts for a single composite key using a sliding window
+// connectionWindow counts the units charged to a single composite key (connections,
+// messages or recipients, per its dimension's unit) using a sliding window.
 // Uses counter-based approach to avoid timestamp accumulation bugs from gossip
 type connectionWindow struct {
-	localCount  int                         // Connections from this node
+	localCount  int                         // Units charged on this node
 	peerCount   int                         // Cached sum of peerCounts (cluster-wide estimate)
 	peerCounts  map[string]peerContribution // nodeID -> that peer's last reported count
 	windowStart time.Time                   // Start of current window
@@ -87,7 +89,7 @@ type peerContribution struct {
 type RateLimitData struct {
 	NodeID       string    `json:"node_id"`       // Source node name (for per-peer attribution)
 	CompositeKey string    `json:"composite_key"` // e.g., "per_ip|IP:1.2.3.4"
-	Count        int       `json:"count"`         // Connection count in current window
+	Count        int       `json:"count"`         // Units charged in the current window
 	WindowStart  time.Time `json:"window_start"`  // Start of this node's window
 	ReportedAt   time.Time `json:"reported_at"`   // When this data was reported
 }
@@ -102,13 +104,19 @@ type SessionContext struct {
 }
 
 // RateLimitStage is the point in the SMTP dialogue a rate-limit check is made
-// at. Each dimension belongs to exactly one stage - the one where the last of
-// its keys becomes known - and is checked and charged only there, so the unit
-// of a limit follows from its keys:
+// at. Each dimension is checked and charged at exactly one stage, the one its
+// unit names (config.RateLimitDimension.EffectiveUnit; see stageForUnit):
 //
-//	IP alone                               -> connections  (StageConnect)
-//	FROM / FROM_DOMAIN / AUTHENTICATED_USER -> messages     (StageMail)
-//	TO / TO_DOMAIN                         -> recipients   (StageRcpt)
+//	connections -> StageConnect
+//	messages    -> StageMail   (the default, unless a key is TO or TO_DOMAIN)
+//	recipients  -> StageRcpt   (the default for TO / TO_DOMAIN keys)
+//
+// StageConnect is asked in Backend.NewSession, which go-smtp calls for every
+// HELO/EHLO that opens a session: the first greeting, a repeated one before
+// AUTH, and the one a client must send again after STARTTLS or XCLIENT. A
+// greeting repeated after a successful AUTH keeps its session and is not
+// asked. So "connections" counts those greetings: a STARTTLS client is
+// charged twice per TCP connection.
 type RateLimitStage int
 
 const (
@@ -117,18 +125,19 @@ const (
 	StageRcpt                          // RCPT TO: one recipient under evaluation
 )
 
-// stageForKeys returns the stage a dimension with these keys is charged at.
-func stageForKeys(keys []string) RateLimitStage {
-	stage := StageConnect
-	for _, key := range keys {
-		switch strings.ToUpper(key) {
-		case "TO", "TO_DOMAIN":
-			return StageRcpt
-		case "FROM", "FROM_DOMAIN", "AUTHENTICATED_USER":
-			stage = StageMail
-		}
+// stageForUnit returns the stage a dimension of this unit (as returned by
+// config.RateLimitDimension.EffectiveUnit) is checked and charged at, and
+// false for a unit it does not know.
+func stageForUnit(unit string) (RateLimitStage, bool) {
+	switch unit {
+	case config.RateLimitUnitConnections:
+		return StageConnect, true
+	case config.RateLimitUnitMessages:
+		return StageMail, true
+	case config.RateLimitUnitRecipients:
+		return StageRcpt, true
 	}
-	return stage
+	return 0, false
 }
 
 // NewRateLimiter creates a new multi-dimensional rate limiter with memberlist gossip
@@ -143,12 +152,21 @@ func NewRateLimiter(rlConfig config.RateLimitConfig, cluster RateLimiterCluster,
 	dimensions := make([]dimensionTracker, 0, len(rlConfig.Dimensions))
 	for _, d := range rlConfig.Dimensions {
 		if d.Limit > 0 && len(d.Keys) > 0 {
+			stage, ok := stageForUnit(d.EffectiveUnit())
+			if !ok {
+				// Config validation refuses an unknown unit; a limiter built
+				// from an unvalidated config drops the dimension rather than
+				// guess what it was meant to count.
+				logger.Error("Ignoring rate limit dimension with an unknown unit",
+					"dimension", d.Name, "unit", d.Unit)
+				continue
+			}
 			dimensions = append(dimensions, dimensionTracker{
 				name:   d.Name,
 				keys:   d.Keys,
 				limit:  d.Limit,
-				window: time.Duration(d.WindowSeconds) * time.Second,
-				stage:  stageForKeys(d.Keys),
+				window: time.Duration(d.EffectiveWindowSeconds()) * time.Second,
+				stage:  stage,
 			})
 		}
 	}

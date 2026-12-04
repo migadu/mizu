@@ -429,10 +429,23 @@ func (s *ServerConfig) Validate() error {
 	// silently enforces nothing, which reads as "protected" but isn't.
 	if s.RateLimit.Enabled {
 		usable := 0
+		// A dimension's windows are kept under its name (and composite key):
+		// two dimensions with one name and the same keys would share counts.
+		nameIndex := make(map[string]int, len(s.RateLimit.Dimensions))
 		for i, dim := range s.RateLimit.Dimensions {
 			if len(dim.Keys) == 0 {
 				return fmt.Errorf("rate_limit.dimensions[%d] (%q) must specify at least one key", i, dim.Name)
 			}
+			if err := dim.validateUnit(); err != nil {
+				return fmt.Errorf("rate_limit.dimensions[%d] (%q) %w", i, dim.Name, err)
+			}
+			if dim.WindowSeconds < 0 {
+				return fmt.Errorf("rate_limit.dimensions[%d] (%q) window_seconds must not be negative (0 or omitted = %d), got %d", i, dim.Name, DefaultRateLimitWindowSeconds, dim.WindowSeconds)
+			}
+			if first, seen := nameIndex[strings.ToLower(dim.Name)]; seen {
+				return fmt.Errorf("rate_limit.dimensions[%d] (%q) repeats the name of rate_limit.dimensions[%d] (%q): names must be unique (case-insensitive), a dimension's counts are kept under its name", i, dim.Name, first, s.RateLimit.Dimensions[first].Name)
+			}
+			nameIndex[strings.ToLower(dim.Name)] = i
 			if dim.Limit > 0 {
 				usable++
 			}
@@ -464,6 +477,29 @@ func (s *ServerConfig) Validate() error {
 		}
 	}
 
+	return nil
+}
+
+// validateUnit refuses an unknown unit, and a unit whose stage comes before
+// one of the dimension's keys is known: such a dimension has no key where it
+// is charged, is skipped there, and would never limit anything.
+func (d RateLimitDimension) validateUnit() error {
+	switch d.EffectiveUnit() {
+	case RateLimitUnitConnections:
+		for _, key := range d.Keys {
+			if !strings.EqualFold(key, "IP") {
+				return fmt.Errorf("unit 'connections' allows only the IP key (a session is charged before MAIL FROM), got keys %v", d.Keys)
+			}
+		}
+	case RateLimitUnitMessages:
+		if d.hasRecipientKey() {
+			return fmt.Errorf("unit 'messages' cannot use TO or TO_DOMAIN keys (a message is charged at MAIL FROM, before any recipient), got keys %v - use unit 'recipients'", d.Keys)
+		}
+	case RateLimitUnitRecipients:
+		// Every key is known at RCPT TO.
+	default:
+		return fmt.Errorf("unit must be 'connections', 'messages', or 'recipients', got '%s'", d.Unit)
+	}
 	return nil
 }
 

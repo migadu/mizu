@@ -867,13 +867,29 @@ telnet localhost 25
     automatically when the file changes on disk (`whitelist_reload_interval_seconds`, default 10).
     A missing/unreadable file logs a warning and is treated as empty until it appears.
     Implementation: [pkg/smtp/rate_limit_whitelist.go](pkg/smtp/rate_limit_whitelist.go) (atomic snapshot swap, lock-free read path)
-- Each dimension is checked and charged at exactly one SMTP stage
-  (`RateLimitStage`, `stageForKeys` in [pkg/smtp/rate_limiter.go](pkg/smtp/rate_limiter.go)),
-  so the unit of a limit follows from its keys: IP alone = connections
-  (charged at EHLO); any of FROM / FROM_DOMAIN / AUTHENTICATED_USER = messages
-  (charged at MAIL); any of TO / TO_DOMAIN = recipients (charged per RCPT).
-  A check that is refused charges nothing (all dimensions are checked before
-  any is incremented)
+- Each dimension is checked and charged at exactly one SMTP stage, the one its
+  `unit` names (`RateLimitDimension.EffectiveUnit` in [pkg/config/types.go](pkg/config/types.go),
+  `stageForUnit` in [pkg/smtp/rate_limiter.go](pkg/smtp/rate_limiter.go)):
+  `connections` (charged at the start of `NewSession`, i.e. per HELO/EHLO that
+  opens a session: again after STARTTLS, not after AUTH; keys must all be IP),
+  `messages` (per MAIL FROM; no TO / TO_DOMAIN key), `recipients` (per RCPT
+  TO; any keys). Omitted, the unit is `recipients` when a key is TO or
+  TO_DOMAIN and `messages` otherwise: **an IP-only dimension counts messages,
+  not connections** (it counted greetings before, so one connection could send
+  unlimited mail under it). It does not limit connection rate: a connection
+  that never gets a MAIL FROM to the rate-limit check costs nothing, and an
+  over-limit IP is refused at MAIL FROM, after `NewSession`'s DNSBL / rDNS and
+  MAIL FROM's sender validation, SPF and MX lookups. A connection throttle,
+  refused at EHLO before any of those, is a dimension of its own with
+  `unit = "connections"`. Validation refuses an unknown unit, a key not yet
+  known at the unit's stage, a name used twice (case-insensitive: windows are
+  kept under the name) and a negative `window_seconds` (0 or omitted = 60,
+  `EffectiveWindowSeconds`). A check that is refused charges nothing (all
+  dimensions are checked before any is incremented). Every refusal, whatever
+  the stage (a refused greeting, MAIL FROM or RCPT TO), counts once in
+  `SMTPMessagesRejected` (`mizu_smtp_messages_rejected_total`) with reason
+  `rate_limit`. Tests:
+  `pkg/smtp/rate_limit_unit_test.go`, `pkg/config/rate_limit_unit_test.go`
 - Configured via `smtp.rate_limit.dimensions` array
 
 ## Workflow Orchestration

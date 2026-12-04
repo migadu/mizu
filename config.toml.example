@@ -135,6 +135,7 @@ name = "per-ip"
 keys = ["IP"]
 limit = 100
 window_seconds = 60
+unit = "messages"
 [server.distributed]
 enabled = false
 global_max_per_ip = 0

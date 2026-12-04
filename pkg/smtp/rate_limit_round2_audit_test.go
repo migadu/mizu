@@ -20,9 +20,11 @@ func newRound2Limiter(t *testing.T, dims ...config.RateLimitDimension) *RateLimi
 
 // C6: every dimension was charged at EHLO, at MAIL and again at each RCPT, so
 // one message to 50 recipients cost a per-IP limit 52 and a per-sender limit
-// 51. Each dimension is charged once, at the stage where its last key becomes
-// known: IP alone = connections, sender-keyed = messages, recipient-keyed =
-// recipients.
+// 51. Each dimension is charged once, at the stage of its unit. With no unit
+// set, recipient-keyed = recipients and everything else = messages - IP alone
+// included: C6 made that connections, which let one connection send unlimited
+// mail under an IP limit (PR #29 review, F4), so this test now expects the IP
+// dimension at MAIL. unit = "connections" is covered in rate_limit_unit_test.go.
 func TestAudit_DimensionIsChargedOnceAtItsOwnStage(t *testing.T) {
 	rl := newRound2Limiter(t,
 		config.RateLimitDimension{Name: "per_ip", Keys: []string{"IP"}, Limit: 3, WindowSeconds: 60},
@@ -32,7 +34,7 @@ func TestAudit_DimensionIsChargedOnceAtItsOwnStage(t *testing.T) {
 	)
 
 	// Two connections, each sending one message to 50 recipients: well inside
-	// "3 connections per IP" and "3 messages per sender".
+	// "3 messages per IP" and "3 messages per sender".
 	for conn := 0; conn < 2; conn++ {
 		base := SessionContext{RemoteAddr: "192.0.2.1"}
 		if err := rl.CheckRateLimit(base); err != nil {
@@ -52,12 +54,20 @@ func TestAudit_DimensionIsChargedOnceAtItsOwnStage(t *testing.T) {
 		}
 	}
 
-	// The limits still bite at their own stage.
-	if err := rl.CheckRateLimit(SessionContext{RemoteAddr: "192.0.2.1"}); err != nil {
-		t.Fatalf("third connection: %v", err)
+	// Greetings charge none of these dimensions.
+	for i := 0; i < 10; i++ {
+		if err := rl.CheckRateLimit(SessionContext{RemoteAddr: "192.0.2.1"}); err != nil {
+			t.Fatalf("greeting %d: %v", i+1, err)
+		}
 	}
-	if err := rl.CheckRateLimit(SessionContext{RemoteAddr: "192.0.2.1"}); err == nil {
-		t.Fatal("fourth connection within the window must be refused by per_ip")
+
+	// The limits still bite at their own stage.
+	fromIP := SessionContext{RemoteAddr: "192.0.2.1", From: "other@example.org", Stage: StageMail}
+	if err := rl.CheckRateLimit(fromIP); err != nil {
+		t.Fatalf("third message from the IP: %v", err)
+	}
+	if err := rl.CheckRateLimit(fromIP); err == nil {
+		t.Fatal("fourth message from the IP within the window must be refused by per_ip")
 	}
 	mail := SessionContext{RemoteAddr: "192.0.2.9", From: "sender@example.org", Stage: StageMail}
 	if err := rl.CheckRateLimit(mail); err != nil {

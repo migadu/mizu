@@ -212,12 +212,12 @@ func TestAudit_DistributedTrackerCountsEachIPv6Address(t *testing.T) {
 func TestAudit_RateLimiterCountsEachIPv6Address(t *testing.T) {
 	newLimiter := func(t *testing.T) *RateLimiter {
 		rl := NewRateLimiter(config.RateLimitConfig{Enabled: true, Dimensions: []config.RateLimitDimension{
-			{Name: "per_ip", Keys: []string{"IP"}, Limit: 1, WindowSeconds: 60},
+			{Name: "per_ip", Keys: []string{"IP"}, Unit: config.RateLimitUnitConnections, Limit: 1, WindowSeconds: 60},
 		}}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 		t.Cleanup(rl.Shutdown)
 		return rl
 	}
-	// An IP-only dimension is charged when the client greets.
+	// The dimension counts connections, so it is charged when the client greets.
 	greet := func(rl *RateLimiter, ip string) error {
 		return rl.CheckRateLimit(SessionContext{RemoteAddr: ip, Stage: StageConnect})
 	}

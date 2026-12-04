@@ -571,10 +571,71 @@ type RateLimitConfig struct {
 
 // RateLimitDimension defines a single rate limit dimension with configurable key combination
 type RateLimitDimension struct {
-	Name          string   `toml:"name"`           // Human-readable name for this dimension
-	Keys          []string `toml:"keys"`           // Dimension keys to combine (IP, FROM, FROM_DOMAIN, TO, TO_DOMAIN)
-	Limit         int      `toml:"limit"`          // Max connections/emails per window (0 = unlimited)
-	WindowSeconds int      `toml:"window_seconds"` // Time window for rate limiting in seconds (default: 60)
+	Name          string   `toml:"name"`           // Human-readable name for this dimension, unique (case-insensitive): its counts are kept under it
+	Keys          []string `toml:"keys"`           // Dimension keys to combine (IP, FROM, FROM_DOMAIN, TO, TO_DOMAIN, AUTHENTICATED_USER)
+	Limit         int      `toml:"limit"`          // Max units (see Unit) per window (0 = unlimited)
+	WindowSeconds int      `toml:"window_seconds"` // Time window for rate limiting in seconds (0 or omitted = 60, see EffectiveWindowSeconds)
+	// Unit is what one charge against Limit counts: "connections",
+	// "messages" or "recipients" (case-insensitive; see the RateLimitUnit
+	// constants). Omitted, it is "recipients" when a key is TO or TO_DOMAIN
+	// and "messages" otherwise (EffectiveUnit).
+	Unit string `toml:"unit"`
+}
+
+// What a rate-limit dimension counts, and so the SMTP stage it is checked and
+// charged at. A key that is not known yet at that stage would leave the
+// dimension without a key there, so validation refuses it.
+const (
+	// RateLimitUnitConnections counts sessions, charged when a greeting opens
+	// one. Only the peer address is known then: keys must all be IP.
+	RateLimitUnitConnections = "connections"
+	// RateLimitUnitMessages counts mail transactions, charged at MAIL FROM.
+	// The recipient is not known yet: no TO or TO_DOMAIN key.
+	RateLimitUnitMessages = "messages"
+	// RateLimitUnitRecipients counts recipients, charged at each RCPT TO.
+	// Every key is known by then.
+	RateLimitUnitRecipients = "recipients"
+)
+
+// EffectiveUnit returns what the dimension's limit counts: Unit lower-cased,
+// or, when Unit is empty, "recipients" if a key is TO or TO_DOMAIN (those are
+// only known per RCPT) and "messages" otherwise. An IP-only dimension
+// therefore counts messages unless it says unit = "connections". This is the
+// one place the default is decided.
+func (d RateLimitDimension) EffectiveUnit() string {
+	if d.Unit != "" {
+		return strings.ToLower(d.Unit)
+	}
+	if d.hasRecipientKey() {
+		return RateLimitUnitRecipients
+	}
+	return RateLimitUnitMessages
+}
+
+// DefaultRateLimitWindowSeconds is the window of a rate-limit dimension that
+// leaves window_seconds out (or sets it to 0).
+const DefaultRateLimitWindowSeconds = 60
+
+// EffectiveWindowSeconds returns the dimension's window in seconds:
+// WindowSeconds, or DefaultRateLimitWindowSeconds when it is not positive. A
+// zero window would restart at every check, so the dimension would never limit
+// anything; validation refuses a negative one.
+func (d RateLimitDimension) EffectiveWindowSeconds() int {
+	if d.WindowSeconds <= 0 {
+		return DefaultRateLimitWindowSeconds
+	}
+	return d.WindowSeconds
+}
+
+// hasRecipientKey reports whether any key is TO or TO_DOMAIN.
+func (d RateLimitDimension) hasRecipientKey() bool {
+	for _, key := range d.Keys {
+		switch strings.ToUpper(key) {
+		case "TO", "TO_DOMAIN":
+			return true
+		}
+	}
+	return false
 }
 
 // DNSConfig holds DNS resolver configuration (global for all DNS operations)

@@ -36,7 +36,7 @@ func TestRateLimiter_WhitelistedIP(t *testing.T) {
 	defer rl.Shutdown()
 
 	// Non-whitelisted IP is limited after 2.
-	other := SessionContext{RemoteAddr: "8.8.8.8:25", From: "a@x.com"}
+	other := SessionContext{RemoteAddr: "8.8.8.8:25", From: "a@x.com", Stage: StageMail}
 	for i := 0; i < 2; i++ {
 		if err := rl.CheckRateLimit(other); err != nil {
 			t.Fatalf("email %d should be allowed: %v", i+1, err)
@@ -47,7 +47,7 @@ func TestRateLimiter_WhitelistedIP(t *testing.T) {
 	}
 
 	// Exact whitelisted IP bypasses.
-	exact := SessionContext{RemoteAddr: "10.1.2.3:25", From: "a@x.com"}
+	exact := SessionContext{RemoteAddr: "10.1.2.3:25", From: "a@x.com", Stage: StageMail}
 	for i := 0; i < 50; i++ {
 		if err := rl.CheckRateLimit(exact); err != nil {
 			t.Fatalf("whitelisted IP should bypass at %d: %v", i+1, err)
@@ -55,7 +55,7 @@ func TestRateLimiter_WhitelistedIP(t *testing.T) {
 	}
 
 	// Address inside whitelisted CIDR bypasses.
-	cidr := SessionContext{RemoteAddr: "192.168.5.9:25", From: "a@x.com"}
+	cidr := SessionContext{RemoteAddr: "192.168.5.9:25", From: "a@x.com", Stage: StageMail}
 	for i := 0; i < 50; i++ {
 		if err := rl.CheckRateLimit(cidr); err != nil {
 			t.Fatalf("IP in whitelisted CIDR should bypass at %d: %v", i+1, err)
@@ -115,7 +115,7 @@ func TestRateLimiter_WhitelistFromFile(t *testing.T) {
 
 	cfg := oneDimConfig(1)
 	// A sender-keyed dimension too, so the Mail-stage checks below exercise a
-	// limit (per_ip alone is only charged at connect).
+	// limit on the sender as well as per_ip (which counts messages).
 	cfg.Dimensions = append(cfg.Dimensions,
 		config.RateLimitDimension{Name: "per_ip_from", Keys: []string{"IP", "FROM"}, Limit: 1, WindowSeconds: 60})
 	cfg.WhitelistedIPsFile = ipsFile
@@ -157,7 +157,7 @@ func TestRateLimiter_WhitelistFileAppearsLater(t *testing.T) {
 	defer rl.Shutdown()
 
 	// Missing file at startup: limiter comes up empty (no crash), IP is limited.
-	ctx := SessionContext{RemoteAddr: "203.0.113.99:25", From: "a@x.com"}
+	ctx := SessionContext{RemoteAddr: "203.0.113.99:25", From: "a@x.com", Stage: StageMail}
 	for i := 0; i < 2; i++ {
 		if err := rl.CheckRateLimit(ctx); err != nil {
 			t.Fatalf("email %d should be allowed pre-file: %v", i+1, err)
@@ -199,7 +199,7 @@ func TestRateLimiter_WhitelistHotReload(t *testing.T) {
 	rl := NewRateLimiter(cfg, nil, discardLogger())
 	defer rl.Shutdown()
 
-	ctx := SessionContext{RemoteAddr: "198.51.100.42:25", From: "a@x.com"}
+	ctx := SessionContext{RemoteAddr: "198.51.100.42:25", From: "a@x.com", Stage: StageMail}
 
 	// Initially not whitelisted: limited after 2.
 	for i := 0; i < 2; i++ {

@@ -29,25 +29,28 @@ func TestRateLimiter_IPDimension(t *testing.T) {
 	rl := NewRateLimiter(cfg, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	defer rl.Shutdown()
 
+	// With no unit set, an IP dimension counts messages (charged at MAIL FROM).
 	ctx := SessionContext{
 		RemoteAddr: "192.168.1.100:12345",
+		Stage:      StageMail,
 	}
 
-	// Should allow first 3 connections
+	// Should allow first 3 messages
 	for i := 0; i < 3; i++ {
 		if err := rl.CheckRateLimit(ctx); err != nil {
-			t.Fatalf("Connection %d should be allowed, got error: %v", i+1, err)
+			t.Fatalf("Message %d should be allowed, got error: %v", i+1, err)
 		}
 	}
 
-	// 4th connection should be blocked
+	// 4th message should be blocked
 	if err := rl.CheckRateLimit(ctx); err == nil {
-		t.Fatal("4th connection should be rate limited")
+		t.Fatal("4th message should be rate limited")
 	}
 
 	// Different IP should be allowed
 	ctx2 := SessionContext{
 		RemoteAddr: "192.168.1.101:12345",
+		Stage:      StageMail,
 	}
 	if err := rl.CheckRateLimit(ctx2); err != nil {
 		t.Fatalf("Different IP should be allowed, got error: %v", err)
@@ -333,19 +336,25 @@ func TestRateLimiter_MultipleDimensions(t *testing.T) {
 		}
 	}
 	if err := rl.CheckRateLimit(other); err == nil {
-		t.Fatal("6th email from different@example.com should be blocked by sender limit (5)")
+		t.Fatal("6th email from different@example.com should be blocked")
 	}
 
-	// The IP dimension is charged per connection, independently of messages:
-	// the 11 messages above cost it nothing.
+	// The IP dimension counts the messages of every sender from the address:
+	// the 10 accepted above used it up (the two refused cost nothing), so a
+	// third sender is refused by it at once. Greetings are not charged.
 	conn := SessionContext{RemoteAddr: "192.168.1.100:12345"}
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 20; i++ {
 		if err := rl.CheckRateLimit(conn); err != nil {
-			t.Fatalf("Connection %d should be allowed, got error: %v", i+1, err)
+			t.Fatalf("Greeting %d should be allowed, got error: %v", i+1, err)
 		}
 	}
-	if err := rl.CheckRateLimit(conn); err == nil {
-		t.Fatal("11th connection should be blocked by IP limit (10)")
+	third := SessionContext{
+		RemoteAddr: "192.168.1.100:12345",
+		From:       "third@example.com",
+		Stage:      StageMail,
+	}
+	if err := rl.CheckRateLimit(third); err == nil {
+		t.Fatal("11th email from the IP should be blocked by IP limit (10)")
 	}
 }
 
@@ -370,6 +379,7 @@ func TestRateLimiter_SlidingWindow(t *testing.T) {
 
 	ctx := SessionContext{
 		RemoteAddr: "192.168.1.100:12345",
+		Stage:      StageMail,
 	}
 
 	// Use up the limit

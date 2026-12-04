@@ -170,7 +170,12 @@ func exampleServer() ServerConfig {
 			WhitelistedSendersFile:         "",
 			WhitelistReloadIntervalSeconds: 10,
 			Dimensions: []RateLimitDimension{
-				{Name: "per-ip", Keys: []string{"IP"}, Limit: 100, WindowSeconds: 60},
+				// unit: "connections", "messages" or "recipients". Omitted, it
+				// is "recipients" for TO / TO_DOMAIN keys, "messages" otherwise.
+				// A messages limit does not throttle connections: that, refused
+				// at EHLO before the DNSBL, rDNS and MAIL FROM lookups, is a
+				// second IP dimension with unit "connections" and its own name.
+				{Name: "per-ip", Keys: []string{"IP"}, Limit: 100, WindowSeconds: 60, Unit: RateLimitUnitMessages},
 			},
 		},
 
