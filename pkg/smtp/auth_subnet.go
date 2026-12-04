@@ -59,6 +59,26 @@ func bucketIP(ip string) string {
 	return prefix.Addr().String()
 }
 
+// canonicalIP is the key the per-IP connection and rate limits count a peer
+// under: the address itself in canonical text form, with a 4-in-6 address
+// (::ffff:192.0.2.1) unmapped so that it shares its IPv4 address's budget.
+// Unparseable input is returned unchanged.
+//
+// Unlike bucketIP it does not pool an IPv6 /64. Large senders run many hosts
+// inside one /64 (Gmail's outbound hosts, for one); counted per /64 they
+// shared one max_connections_per_ip and one IP rate budget, and their mail
+// was deferred. A host rotating through the addresses of its /64 gets a
+// budget per address, and the total caps (max_connections) bound how many
+// connections it holds. The auth tiers keep bucketIP: there every address of
+// an allocation really is a free identity for one attacker.
+func canonicalIP(ip string) string {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	return addr.Unmap().String()
+}
+
 // subnetMember is one distinct failing identity inside a subnet (an IPv4
 // address or an IPv6 /64), with enough recency to window it out.
 type subnetMember struct {

@@ -70,8 +70,8 @@ func (l *AcceptLimiter) Accept() (net.Conn, error) {
 		ip := peerIP(c.RemoteAddr())
 		countPerIP := l.maxPerIP > 0 && !l.exempt(ip)
 
-		// The per-IP count keys IPv6 on the /64 (acceptKey); the exemption
-		// above and the log line use the real address.
+		// The per-IP count keys on the canonical address (acceptKey); the
+		// exemption above and the log line use the address as received.
 		key := acceptKey(ip)
 		reason := l.acquire(key, countPerIP)
 		if reason != "" {
@@ -156,10 +156,11 @@ func (l *AcceptLimiter) Refused() uint64 {
 }
 
 // acceptKey is the per-IP counting key for a peer address: the address itself
-// for IPv4, its /64 for IPv6. One IPv6 allocation is 2^64 addresses; keyed on
-// the full address each would get its own budget and only the total cap would
-// bound a single host.
-func acceptKey(ip string) string { return bucketIP(ip) }
+// (canonicalIP), so a 4-in-6 peer shares its IPv4 budget. IPv6 is not pooled
+// by /64: large senders run many hosts inside one, and a per-/64 count closed
+// their sockets at accept. A host rotating through the addresses of its /64
+// gets a slot per address and is bounded by maxTotal (max_connections).
+func acceptKey(ip string) string { return canonicalIP(ip) }
 
 // peerIP extracts the bare IP from a peer address.
 func peerIP(addr net.Addr) string {

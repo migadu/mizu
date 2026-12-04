@@ -403,7 +403,7 @@ func (dt *DistributedTracker) Stop() {
 // checking and returns the lease that owns it.
 func (dt *DistributedTracker) Acquire(remoteAddr string) (*ConnLease, error) {
 	host, _, _ := parseAddr(remoteAddr)
-	host = bucketIP(host) // same key the local tracker counts under
+	host = canonicalIP(host) // same key the local tracker counts under and gossips
 
 	// Step 1: Check local limit (fast path)
 	lease, err := dt.local.Acquire(remoteAddr)

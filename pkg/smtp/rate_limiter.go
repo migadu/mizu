@@ -349,9 +349,9 @@ func (rl *RateLimiter) buildCompositeKey(keys []string, sessionCtx SessionContex
 			if ip == "" {
 				return "" // Can't build key without IP
 			}
-			// IPv6 is keyed on the /64 (see bucketIP): per-address keys give
-			// one host 2^64 budgets.
-			parts = append(parts, fmt.Sprintf("IP:%s", bucketIP(ip)))
+			// The exact peer address (canonicalIP), not its IPv6 /64: large
+			// senders run many hosts inside one /64, which shared one budget.
+			parts = append(parts, fmt.Sprintf("IP:%s", canonicalIP(ip)))
 
 		case "FROM":
 			if sessionCtx.From == "" {

@@ -263,9 +263,10 @@ func (ct *ConnectionTracker) Acquire(remoteAddr string) (*ConnLease, error) {
 		// If no port, assume it's just an IP
 		host = remoteAddr
 	}
-	// Per-IP limits key IPv6 on the /64: one allocation is 2^64 addresses,
-	// each of which would otherwise get its own budget.
-	host = bucketIP(host)
+	// Per-IP limits count the exact peer address (canonicalIP), not its IPv6
+	// /64: large senders run many hosts inside one /64. A host rotating
+	// through its /64 is bounded by maxConnections.
+	host = canonicalIP(host)
 
 	// Check global connection limit (lock-free check first)
 	if ct.maxConnections > 0 && int(ct.totalConnections.Load()) >= ct.maxConnections {
@@ -333,7 +334,7 @@ func (ct *ConnectionTracker) GetTotalCount() int {
 // GetCountForIP returns the current connection count for a specific IP.
 // This is more efficient than GetStats() when you only need one IP's count.
 func (ct *ConnectionTracker) GetCountForIP(ip string) int {
-	ip = bucketIP(ip)
+	ip = canonicalIP(ip)
 	shard := ct.getShard(ip)
 	shard.mu.RLock()
 	defer shard.mu.RUnlock()

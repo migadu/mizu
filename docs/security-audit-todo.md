@@ -71,6 +71,7 @@ before its fix.
 - [ ] **A11 (low-medium) per-IP limits key IPv6 on the /128.**
   `connection_tracker.go:254`, `rate_limiter.go:292`, and reputation in
   `pkg/stats`. The auth tiers bucket by /64 (`bucketIP`); these do not.
+  → Tried and reverted (2026-12-04). Keyed by the /64 (review of round 2, below), connection and rate limits pooled every host a large sender runs inside one /64 (Gmail's outbound hosts share one): at `max_connections_per_ip = 10` the eleventh socket from any of them was closed at accept, and an IP rate-limit dimension was shared by all of them, deferring legitimate mail. They count the exact address again (`canonicalIP`; a 4-in-6 address counts as its IPv4 address); a host rotating through its /64 gets a budget per address, and only `max_connections` bounds how many connections it holds. Tests: `TestAudit_*CountsEachIPv6Address` (`pkg/smtp/ipv6_peer_key_test.go`); their "4-in-6 is the IPv4 peer" subtests are guards that pass before and after the fix (`bucketIP` already unmapped 4-in-6). `TestAudit_CanonicalIP` (`pkg/smtp/canonical_ip_test.go`; written with the fix, not seen failing first, since the function is new). The auth tiers keep the /64: `TestAudit_AuthLimiterStillPoolsOneIPv6Prefix` (a guard: passes before and after the fix), `TestIPv6MemberBucketing`. During a rolling upgrade from a /64 build, IPv6 counts gossiped by old and new nodes do not combine. **Still open:** a separate, larger per-/64 limit, if one is ever wanted.
 - [x] **A12 (low-medium) reputation `whitelist_hosts` trusts an unconfirmed
   PTR.** `pkg/smtp/server.go:568` takes `names[0]` with no forward lookup;
   `server.go:599` suffix-matches it. Applies where `whitelist_hosts` is set.
@@ -191,8 +192,10 @@ Raised by the review and left for a decision:
 - **A6** remainder: a backend error while refetching at MAIL FROM is still a
   permanent 550; `ResolveSender` would need a third "temporary" outcome.
 - **A11** IPv6 /64 keying for connection limits, rate limits and reputation.
-  Needs a decision: large providers send from many addresses inside one /64,
-  so `max_connections_per_ip` applied per /64 could throttle legitimate mail.
+  Decided 2026-12-04: connection and rate limits count the exact address,
+  because large providers send from many hosts inside one /64 and a per-/64
+  `max_connections_per_ip` deferred their mail. Still a decision: a separate,
+  larger per-/64 limit, if one is ever wanted (reputation is per address too).
 - **A13** remainder: username as a Prometheus label (cardinality).
 - **A14** `mizu-admin auth` secrets on the command line.
 - **A15** reputation sync object naming (functional, not security).
@@ -440,6 +443,10 @@ Code review of the uncommitted tree; fixed:
 - [x] **A11** every per-IP limit keys IPv6 on the /64 (`bucketIP`): accept
   limiter, `ConnectionTracker`, `DistributedTracker`, the rate limiter's IP
   key. Tests: `TestAudit_*KeysIPv6ByPrefix`.
+  → Reverted 2026-12-04: large senders run many hosts inside one /64, which
+  then shared one connection and rate budget. These four count the exact
+  address again (`canonicalIP`); only the auth tiers keep the /64. The tests
+  above were replaced by `TestAudit_*CountsEachIPv6Address` (see A11).
 - [x] Delivery 403 is a permanent 550 on every server, not only with the
   recipient cache on. Test: `TestAudit_Delivery403IsPermanentWithoutRecipientCache`.
   For a POST with one recipient: since the PR #29 review a 403 for several is

@@ -193,8 +193,17 @@ Key packages:
      EHLO (go-smtp calls `NewSession` from the greeting), so without it a peer
      that never greets is uncounted. Sits under PROXY protocol and TLS; trusted
      proxies are exempt from the per-IP count
-   - Every per-IP limit here keys IPv6 on the /64 (`bucketIP`), like the auth
-     limiter: accept limiter, both trackers, and the rate limiter's IP key
+   - Every per-IP limit here counts the exact peer address (`canonicalIP`; a
+     4-in-6 address counts as its IPv4 address): accept limiter, both
+     trackers, and the rate limiter's IP key. **Not the /64**, unlike the auth
+     tiers: large senders run many hosts inside one /64 (Gmail's outbound
+     hosts do), and per /64 they shared one `max_connections_per_ip` and one
+     IP rate budget, so their mail was deferred. A host rotating through its
+     /64 gets a budget per address; only `max_connections` (tracker and accept
+     limiter totals) bounds how many connections it holds.
+     Tests: `TestAudit_*CountsEachIPv6Address`. During a rolling upgrade from
+     a build that keyed by /64, IPv6 counts gossiped by old and new nodes do
+     not combine (different keys) until every node runs the new build
    - `ConnectionTracker`: Local per-IP and global connection limits. Slots are
      `ConnLease`s held by the session: the reaper may take a slot, after which
      the session's own release is a no-op (never release by address when a
