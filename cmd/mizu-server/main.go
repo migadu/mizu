@@ -371,6 +371,14 @@ func main() {
 		})
 	}
 
+	// Every server has registered its cluster handlers and state delegates
+	// (createServerBackend). The cluster joined its peers before any of them
+	// existed; from here on, gossip for a [[server]] name nothing here handles
+	// is a mismatch between nodes, and is warned about.
+	if clusterMgr != nil {
+		clusterMgr.ServersRegistered()
+	}
+
 	// Wait briefly for servers to start listening
 	time.Sleep(100 * time.Millisecond)
 

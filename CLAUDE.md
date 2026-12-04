@@ -119,7 +119,55 @@ Key packages:
      once a member has been missing past `LeaderGracePeriod`, then every 10 min,
      so a peer with the wrong port or gossip key is not silent.
    - Shares connection state and rate limits across cluster nodes
-   - Message types: `MessageTypeConnectionState`, `MessageTypeRateLimit`
+   - Message types: `MessageTypeConnectionState`, `MessageTypeRateLimit`,
+     `MessageTypeAuthRateLimit`
+   - **Gossip and push/pull state are per `[[server]]` name**
+     (`Cluster.Scoped`): a message or state entry reaches only the server of
+     the same name on the receiving node, so every node must use the same
+     names for the same roles (the ansible template does). Anything for a name
+     this node does not handle, or a feature its server of that name has off,
+     is dropped, counted (`mizu_cluster_gossip_dropped_total{type,reason}`,
+     reason `unknown_scope`) and logged the first time, then at most once
+     every 10 min per type and scope while drops continue:
+     `cluster gossip for a server scope this node does not handle - dropped`
+     (push/pull state:
+     `cluster state for a server scope this node does not handle - dropped`),
+     with the scopes this node handles and a hint (gossip also names the type
+     and the sender). Tests: `TestAudit_GossipForAnUnknownScopeIsLogged`,
+     `TestAudit_StateForAnUnknownScopeIsLogged`.
+   - **Not before the servers are registered**: `NewCluster` joins the peers,
+     and the join's push/pull merges their state, before main.go has created
+     any server, so every start drops state and gossip for names that do
+     match. main.go calls `ServersRegistered()` after the server loop; until
+     then a drop is logged at Debug only and does not use up the warning. It
+     is counted as reason `starting` once `SetMetrics` has attached the
+     metrics; the join's own push/pull comes before that and is not counted.
+     A process that never calls `ServersRegistered()` is caught by the first
+     drop 5 min after `NewCluster` (`serversRegisteredDeadline`, far beyond any
+     start): it warns once,
+     `cluster: ServersRegistered was never called - treating this node's servers as registered`,
+     and the servers count as registered from then on. Tests:
+     `TestAudit_DropsWhileServersRegisterAreNotWarnedAbout`,
+     `TestAudit_UnknownScopeIsWarnedAboutOnceServersAreRegistered`,
+     `TestAudit_StartEndsAtTheDeadlineWithoutServersRegistered`.
+   - **Snapshots are ordered per sender**: the envelope names the sender
+     (`node`) and numbers snapshots (`seq`, wall-clock ns, strictly
+     increasing); a receiver drops one not newer than the last it handled from
+     that node, type and scope, so a small snapshot delayed on UDP cannot
+     overwrite a newer large one sent over TCP. Events carry no `seq` and are
+     never dropped. A drop of an older snapshot is counted as reason `stale`;
+     a repeat of the last one (memberlist retransmits routinely) is not. The
+     stream's lock is held while its handler runs, the map lock never is.
+     Numbers keep rising across a restart unless, after a restart the peers'
+     failure detection did not notice (a crash and a quick restart), the wall
+     clock reads earlier than the last number sent before it (stepped back,
+     before or across the restart, and not caught up): the peers then drop
+     its snapshots (`stale`, Debug) until its clock passes their last number
+     or they forget the node.
+     Tests: `TestAudit_OlderSnapshotArrivingLateIsDropped`,
+     `TestAudit_SnapshotsAreOrderedAndEventsAreNot`,
+     `TestAudit_NewerSnapshotWaitsWhileAnOlderOneIsHandled`,
+     `TestAudit_StaleSnapshotsAreCounted`.
 
 3. **SMTP Authentication** ([pkg/smtp/auth.go](pkg/smtp/auth.go))
    - `HTTPAuthenticator`: HTTP-based authentication for submission servers (ports 587/465)
