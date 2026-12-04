@@ -1,6 +1,7 @@
 package smtp
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"net"
@@ -8,7 +9,78 @@ import (
 
 	"migadu/mizu/pkg/config"
 	"migadu/mizu/pkg/stats"
+
+	"github.com/emersion/go-msgauth/authres"
+	"github.com/emersion/go-smtp"
+	"golang.org/x/net/dns/dnsmessage"
 )
+
+func TestMail_SPFUsesEnvelopeSenderDomain(t *testing.T) {
+	const domain = "sender.example"
+	resolver := senderSPFResolver(t, domain)
+
+	for _, from := range []string{"ordinary@sender.example", "a@b@sender.example"} {
+		t.Run(from, func(t *testing.T) {
+			s := &Session{
+				helo:         "client.example",
+				remoteAddr:   "192.0.2.42",
+				serverConfig: &config.ServerConfig{Name: "test", Type: "relay", SPFCheck: true},
+				globalConfig: &config.Config{},
+				Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+				dnsResolver:  resolver,
+			}
+			// go-smtp removes quotes from the local part before calling Mail.
+			if err := s.Mail(context.Background(), from, &smtp.MailOptions{}); err != nil {
+				t.Fatalf("MAIL FROM failed: %v", err)
+			}
+			if result := s.spfResult; result == nil || result.Domain != domain || result.Result.Value != authres.ResultPass {
+				t.Fatalf("SPF result = %+v, want pass for %s", result, domain)
+			}
+		})
+	}
+}
+
+func senderSPFResolver(t *testing.T, domain string) *net.Resolver {
+	t.Helper()
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, addr, err := conn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var query dnsmessage.Message
+			if query.Unpack(buf[:n]) != nil || len(query.Questions) != 1 {
+				continue
+			}
+			question := query.Questions[0]
+			response := dnsmessage.Message{
+				Header:    dnsmessage.Header{ID: query.ID, Response: true, Authoritative: true},
+				Questions: query.Questions,
+			}
+			if question.Name.String() == domain+"." && question.Type == dnsmessage.TypeTXT {
+				response.Answers = []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{Name: question.Name, Class: dnsmessage.ClassINET},
+					Body:   &dnsmessage.TXTResource{TXT: []string{"v=spf1 ip4:192.0.2.42 -all"}},
+				}}
+			}
+			if packet, err := response.Pack(); err == nil {
+				_, _ = conn.WriteTo(packet, addr)
+			}
+		}
+	}()
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, conn.LocalAddr().String())
+		},
+	}
+}
 
 // TestSPFEvaluation_WithPortInRemoteAddr verifies that SPF evaluation works
 // even when the connection address originally had a port.

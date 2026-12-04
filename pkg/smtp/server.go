@@ -1269,14 +1269,9 @@ func (s *Session) Mail(ctx context.Context, from string, opts *smtp.MailOptions)
 			wg.Add(1)
 			concurrency.SafeGo(s.Logger, "spf-check", func() {
 				defer wg.Done()
-				// Extract domain from email address for SPF lookup
-				// SPF library needs the domain to look up SPF records, not the HELO hostname
-				domain := from
-				if idx := strings.Index(from, "@"); idx != -1 {
-					domain = from[idx+1:]
-				}
-				// If no domain could be extracted (e.g., null sender <>), use HELO as fallback
-				if domain == "" || domain == from {
+				// Use the same envelope sender domain for SPF evaluation and alignment.
+				domain := senderDomain
+				if domain == "" {
 					domain = s.helo
 				}
 				res, err := validation.CheckSPF(context.Background(), ip, domain, from, s.dnsResolver)
