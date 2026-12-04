@@ -1,8 +1,7 @@
 package smtp
 
 import (
-	"bytes"
-	"encoding/gob"
+	"encoding/json"
 	"log/slog"
 	"migadu/mizu/pkg/cluster"
 	"migadu/mizu/pkg/concurrency"
@@ -51,8 +50,7 @@ type AuthRateLimitEvent struct {
 	// For USERNAME_* events
 	Username string
 
-	// For *_SUBNET events (gob tolerates the field being absent on old nodes,
-	// and old nodes drop the unknown event types with a warn)
+	// For *_SUBNET events.
 	Subnet string
 }
 
@@ -343,8 +341,6 @@ func (c *ClusterAuthRateLimiter) broadcastRoutine() {
 				continue
 			}
 
-			// Use existing cluster broadcast mechanism
-			// We'll need to add a new message type to cluster package
 			if err := c.cluster.BroadcastAuthRateLimit(data); err != nil {
 				c.logger.Warn("failed to broadcast auth rate limit event", "error", err)
 			}
@@ -352,19 +348,11 @@ func (c *ClusterAuthRateLimiter) broadcastRoutine() {
 	}
 }
 
-// encodeEvent encodes an event using gob
+// encodeEvent produces the JSON payload embedded in the cluster envelope.
 func encodeEvent(event AuthRateLimitEvent) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := gob.NewEncoder(&buf)
-	if err := enc.Encode(event); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return json.Marshal(event)
 }
 
-// decodeEvent decodes an event using gob
 func decodeEvent(data []byte, event *AuthRateLimitEvent) error {
-	buf := bytes.NewBuffer(data)
-	dec := gob.NewDecoder(buf)
-	return dec.Decode(event)
+	return json.Unmarshal(data, event)
 }

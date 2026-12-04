@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strconv"
 	"strings"
@@ -52,7 +53,6 @@ type EventDelegate interface {
 // Cluster manages memberlist-based cluster membership and gossip
 type Cluster struct {
 	ml                     *memberlist.Memberlist
-	broadcasts             *memberlist.TransmitLimitedQueue
 	logger                 *slog.Logger
 	connectionStateHandler func(data []byte)
 	rateLimitHandler       func(data []byte)
@@ -165,18 +165,6 @@ func NewCluster(cfg Config) (*Cluster, error) {
 	// Disable memberlist's built-in logging
 	mlConfig.LogOutput = &logWriter{logger: cfg.Logger}
 
-	// Create broadcast queue for efficient message distribution
-	// Initialize this BEFORE creating memberlist to avoid races
-	cluster.broadcasts = &memberlist.TransmitLimitedQueue{
-		NumNodes: func() int {
-			if cluster.ml == nil {
-				return 0
-			}
-			return cluster.ml.NumMembers()
-		},
-		RetransmitMult: 3, // Retransmit to 3x nodes for reliability
-	}
-
 	// Create memberlist - this can immediately trigger callbacks like NotifyJoin
 	// so all cluster fields must be initialized before this point
 	ml, err := memberlist.Create(mlConfig)
@@ -279,64 +267,50 @@ func (c *Cluster) RegisterAuthRateLimitHandler(handler func(data []byte)) {
 	c.authRateLimitHandler = handler
 }
 
-// BroadcastConnectionState broadcasts connection state to the cluster
+// BroadcastConnectionState broadcasts connection state to the cluster.
 func (c *Cluster) BroadcastConnectionState(data []byte) error {
-	msg := GossipMessage{
-		Type:    MessageTypeConnectionState,
-		Payload: json.RawMessage(data),
-	}
-
-	msgBytes, err := json.Marshal(msg)
-	if err != nil {
-		return fmt.Errorf("failed to marshal message: %w", err)
-	}
-
-	c.broadcasts.QueueBroadcast(&broadcast{
-		msg:    msgBytes,
-		notify: nil,
-	})
-
-	return nil
+	return c.broadcast(MessageTypeConnectionState, data)
 }
 
-// BroadcastRateLimit broadcasts rate limit data to the cluster
+// BroadcastRateLimit broadcasts rate limit data to the cluster.
 func (c *Cluster) BroadcastRateLimit(data []byte) error {
-	msg := GossipMessage{
-		Type:    MessageTypeRateLimit,
-		Payload: json.RawMessage(data),
-	}
-
-	msgBytes, err := json.Marshal(msg)
-	if err != nil {
-		return fmt.Errorf("failed to marshal message: %w", err)
-	}
-
-	c.broadcasts.QueueBroadcast(&broadcast{
-		msg:    msgBytes,
-		notify: nil,
-	})
-
-	return nil
+	return c.broadcast(MessageTypeRateLimit, data)
 }
 
-// BroadcastAuthRateLimit broadcasts auth rate limit data to the cluster
+// BroadcastAuthRateLimit broadcasts auth rate limit data to the cluster.
 func (c *Cluster) BroadcastAuthRateLimit(data []byte) error {
-	msg := GossipMessage{
-		Type:    MessageTypeAuthRateLimit,
-		Payload: json.RawMessage(data),
-	}
+	return c.broadcast(MessageTypeAuthRateLimit, data)
+}
 
-	msgBytes, err := json.Marshal(msg)
+func (c *Cluster) broadcast(kind MessageType, data []byte) error {
+	msg, err := json.Marshal(GossipMessage{Type: kind, Payload: json.RawMessage(data)})
 	if err != nil {
 		return fmt.Errorf("failed to marshal message: %w", err)
 	}
 
-	c.broadcasts.QueueBroadcast(&broadcast{
-		msg:    msgBytes,
-		notify: nil,
-	})
-
-	return nil
+	// Memberlist's UDP queue can retire a message before every peer receives
+	// it. Address each current peer directly, and bound concurrent sends so
+	// one slow peer does not prevent healthy peers from receiving updates.
+	const parallelSends = 8
+	localName := c.LocalNodeName()
+	peers := c.ml.Members()
+	limiter := make(chan struct{}, parallelSends)
+	sendErrors := make([]error, len(peers))
+	var sends sync.WaitGroup
+	for i, peer := range peers {
+		if peer.Name == localName {
+			continue
+		}
+		limiter <- struct{}{}
+		sends.Go(func() {
+			defer func() { <-limiter }()
+			if err := c.ml.SendReliable(peer, msg); err != nil {
+				sendErrors[i] = fmt.Errorf("send message to %q: %w", peer.Name, err)
+			}
+		})
+	}
+	sends.Wait()
+	return errors.Join(sendErrors...)
 }
 
 // Members returns the list of cluster members
@@ -676,9 +650,9 @@ func (c *Cluster) NotifyMsg(data []byte) {
 	}
 }
 
-// GetBroadcasts is called when user data messages can be broadcast
+// GetBroadcasts provides no application payloads for the UDP gossip queue.
 func (c *Cluster) GetBroadcasts(overhead, limit int) [][]byte {
-	return c.broadcasts.GetBroadcasts(overhead, limit)
+	return nil
 }
 
 // LocalState is used for state synchronization on node join
@@ -740,26 +714,6 @@ func (c *Cluster) NotifyUpdate(node *memberlist.Node) {
 }
 
 // --- Helper Types ---
-
-// broadcast implements memberlist.Broadcast
-type broadcast struct {
-	msg    []byte
-	notify chan<- struct{}
-}
-
-func (b *broadcast) Invalidates(other memberlist.Broadcast) bool {
-	return false // Don't invalidate other broadcasts
-}
-
-func (b *broadcast) Message() []byte {
-	return b.msg
-}
-
-func (b *broadcast) Finished() {
-	if b.notify != nil {
-		close(b.notify)
-	}
-}
 
 type logWriter struct {
 	logger *slog.Logger
