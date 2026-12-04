@@ -98,7 +98,7 @@ func sanitizePeerConnections(conns map[string]int) map[string]int {
 	if conns == nil {
 		return nil
 	}
-	out := make(map[string]int, len(conns))
+	out := make(map[string]int, min(len(conns), maxPeerConnIPs))
 	for host, count := range conns {
 		if host == "" || count <= 0 {
 			continue
@@ -216,15 +216,10 @@ func (dt *DistributedTracker) MergeState(data []byte) {
 		return
 	}
 
-	// Update local vector clock with remote clock
-	if snapshot.VectorClock != nil {
-		dt.clockMu.Lock()
-		dt.vectorClock.Update(snapshot.VectorClock)
-		dt.clockMu.Unlock()
+	// Apply the same capacity and conflict checks as periodic updates.
+	if !dt.mergeConnectionSnapshot(snapshot) {
+		return
 	}
-
-	// We can just use the same handler as for gossip messages
-	dt.handleGossipMessage(data)
 
 	clockStr := "nil"
 	if snapshot.VectorClock != nil {
@@ -338,22 +333,24 @@ func (dt *DistributedTracker) cleanupStalePeers() {
 	dt.peerMu.Lock()
 	defer dt.peerMu.Unlock()
 
-	now := time.Now()
-	removed := 0
-	staleThreshold := 5 * time.Minute
+	if removed := dt.removeStalePeers(time.Now()); removed > 0 {
+		dt.logger.Debug("Cleaned up stale peer connections",
+			"removed", removed,
+			"remaining_peers", len(dt.peerConnections))
+	}
+}
 
+// removeStalePeers prunes old entries. The caller holds dt.peerMu.
+func (dt *DistributedTracker) removeStalePeers(now time.Time) int {
+	const staleThreshold = 5 * time.Minute
+	removed := 0
 	for hostname, peer := range dt.peerConnections {
 		if now.Sub(peer.UpdatedAt) > staleThreshold {
 			delete(dt.peerConnections, hostname)
 			removed++
 		}
 	}
-
-	if removed > 0 {
-		dt.logger.Debug("Cleaned up stale peer connections",
-			"removed", removed,
-			"remaining_peers", len(dt.peerConnections))
-	}
+	return removed
 }
 
 // CacheRecipientNotFound adds a recipient to the "not found" cache (404 responses)
@@ -610,12 +607,36 @@ func (dt *DistributedTracker) handleGossipMessage(data []byte) {
 		return
 	}
 
+	dt.mergeConnectionSnapshot(snapshot)
+}
+
+func (dt *DistributedTracker) mergeConnectionSnapshot(snapshot ConnectionSnapshot) bool {
+	if snapshot.Hostname == "" {
+		return false
+	}
+
 	// Perform conflict resolution using vector clocks
 	shouldMerge := true
 	conflictType := "new"
 
+	// Memberlist callbacks can take peerMu, so read membership before it.
+	members := 0
+	if dt.cluster != nil {
+		members = dt.cluster.NumMembers()
+	}
+	capacity := cluster.PeerStateCapacity(members)
+	now := time.Now()
+
 	dt.peerMu.Lock()
-	if existingPeer, exists := dt.peerConnections[snapshot.Hostname]; exists && existingPeer.VectorClock != nil && snapshot.VectorClock != nil {
+	existingPeer, exists := dt.peerConnections[snapshot.Hostname]
+	if !exists && len(dt.peerConnections) >= capacity {
+		dt.removeStalePeers(now)
+		if len(dt.peerConnections) >= capacity {
+			dt.peerMu.Unlock()
+			return false
+		}
+	}
+	if exists && existingPeer.VectorClock != nil && snapshot.VectorClock != nil {
 		comparison := snapshot.VectorClock.Compare(existingPeer.VectorClock)
 		switch comparison {
 		case 1:
@@ -658,7 +679,7 @@ func (dt *DistributedTracker) handleGossipMessage(data []byte) {
 			Connections: sanitized,
 			TotalCount:  total,
 			VectorClock: snapshot.VectorClock,
-			UpdatedAt:   time.Now(),
+			UpdatedAt:   now,
 		}
 
 		// Update peer state
@@ -687,9 +708,11 @@ func (dt *DistributedTracker) handleGossipMessage(data []byte) {
 			"unique_ips", len(snapshot.Connections),
 			"conflict_type", conflictType,
 			"vector_clock", clockStr)
-	} else {
-		dt.peerMu.Unlock()
+		return true
 	}
+
+	dt.peerMu.Unlock()
+	return false
 }
 
 // mergeRecipientCache merges recipient cache from a peer snapshot
@@ -924,8 +947,8 @@ func (dt *DistributedTracker) downloadPeerState(objectKey string) error {
 		return fmt.Errorf("failed to unmarshal: %w", err)
 	}
 
-	// Process the update (same as memberlist gossip)
-	dt.handleGossipMessage(data)
+	// Process the update (same as memberlist gossip).
+	dt.mergeConnectionSnapshot(snapshot)
 
 	return nil
 }

@@ -5,6 +5,9 @@ import (
 	"sync"
 )
 
+// Allow extra history beyond the live peer budget and keep a local slot.
+const maxVectorClockEntries = 2*maxTrackedPeers + 1
+
 // VectorClock implements a vector clock for distributed conflict resolution
 // Each node maintains a logical clock that increments on local events and
 // merges with clocks from remote nodes to establish causality relationships
@@ -60,8 +63,16 @@ func (vc *VectorClock) Update(remote *VectorClock) {
 		vc.clocks = make(map[string]uint64)
 	}
 
+	// Reserve room for the local clock even if it has yet to be incremented.
+	if _, exists := vc.clocks[vc.localID]; !exists {
+		vc.clocks[vc.localID] = 0
+	}
 	for nodeID, remoteClock := range remoteClocks {
-		if localClock, exists := vc.clocks[nodeID]; !exists || remoteClock > localClock {
+		localClock, exists := vc.clocks[nodeID]
+		if !exists && len(vc.clocks) >= maxVectorClockEntries {
+			continue
+		}
+		if !exists || remoteClock > localClock {
 			vc.clocks[nodeID] = remoteClock
 		}
 	}
@@ -74,7 +85,7 @@ func (vc *VectorClock) Update(remote *VectorClock) {
 // Returns:
 //   - 1 if vc happened after other (vc > other)
 //   - -1 if vc happened before other (vc < other)
-//   - 0 if vc and other are concurrent (vc || other)
+//   - 0 if the clocks are concurrent, equal, or capacity prevents a comparison
 func (vc *VectorClock) Compare(other *VectorClock) int {
 	if other == nil {
 		return 1
@@ -84,6 +95,12 @@ func (vc *VectorClock) Compare(other *VectorClock) int {
 	// (see snapshot()), which avoids an AB/BA deadlock under concurrent access.
 	vcClocks := vc.snapshot()
 	otherClocks := other.snapshot()
+
+	// A full clock can have omitted history. Let callers use their existing
+	// tiebreaker instead of claiming a causal order from partial entries.
+	if len(vcClocks) >= maxVectorClockEntries || len(otherClocks) >= maxVectorClockEntries {
+		return 0
+	}
 
 	// Collect all node IDs from both clocks
 	allNodes := make(map[string]bool)
@@ -177,6 +194,16 @@ func (vc *VectorClock) UnmarshalJSON(data []byte) error {
 	// so a later Increment/Update (which assigns into the map) cannot panic.
 	if tmp.Clocks == nil {
 		tmp.Clocks = make(map[string]uint64)
+	} else if len(tmp.Clocks) >= maxVectorClockEntries {
+		bounded := make(map[string]uint64, maxVectorClockEntries)
+		bounded[tmp.LocalID] = tmp.Clocks[tmp.LocalID]
+		for id, value := range tmp.Clocks {
+			if len(bounded) >= maxVectorClockEntries {
+				break
+			}
+			bounded[id] = value
+		}
+		tmp.Clocks = bounded
 	}
 
 	vc.mu.Lock()
@@ -197,7 +224,9 @@ func (vc *VectorClock) GetClock(nodeID string) uint64 {
 
 // GetLocalClock returns the clock value for the local node
 func (vc *VectorClock) GetLocalClock() uint64 {
-	return vc.GetClock(vc.localID)
+	vc.mu.RLock()
+	defer vc.mu.RUnlock()
+	return vc.clocks[vc.localID]
 }
 
 // String returns a string representation of the vector clock
