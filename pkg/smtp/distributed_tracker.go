@@ -610,6 +610,10 @@ func (dt *DistributedTracker) handleGossipMessage(data []byte) {
 		return
 	}
 
+	dt.mergeConnectionSnapshot(snapshot)
+}
+
+func (dt *DistributedTracker) mergeConnectionSnapshot(snapshot ConnectionSnapshot) {
 	// Perform conflict resolution using vector clocks
 	shouldMerge := true
 	conflictType := "new"
