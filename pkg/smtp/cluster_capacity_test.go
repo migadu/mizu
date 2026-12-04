@@ -15,8 +15,9 @@ func TestRateLimiterKeepsWindowsWithinCapacity(t *testing.T) {
 		dimensions: []dimensionTracker{{
 			name: "sender", keys: []string{"FROM"}, limit: 5, window: time.Hour,
 		}},
-		windows: make(map[string]*connectionWindow, capacity),
-		logger:  slog.New(slog.DiscardHandler),
+		windows:       make(map[string]*connectionWindow, capacity),
+		logger:        slog.New(slog.DiscardHandler),
+		gossipEnabled: true,
 	}
 	for i := range capacity {
 		rl.windows[fmt.Sprintf("sender|FROM:sender-%d@example.test", i)] = &connectionWindow{
@@ -25,6 +26,14 @@ func TestRateLimiterKeepsWindowsWithinCapacity(t *testing.T) {
 	}
 
 	const sender = "next@example.test"
+	rl.MergeGossipData([]RateLimitData{{
+		NodeID: "peer.example.test", CompositeKey: "sender|FROM:" + sender,
+		Count: 1, WindowStart: now, ReportedAt: now,
+	}})
+	if got := len(rl.windows); got != capacity {
+		t.Errorf("peer merge stored %d windows at a full capacity of %d", got, capacity)
+	}
+
 	if err := rl.CheckRateLimit(SessionContext{From: sender}); err != nil {
 		t.Fatal(err)
 	}
@@ -60,6 +69,15 @@ func TestRateLimiterKeepsKnownPeerContributionsAtCapacity(t *testing.T) {
 	if len(window.peerCounts) != capacity || window.peerCount != capacity+1 {
 		t.Errorf("stored %d contributions with sum %d, want %d with sum %d", len(window.peerCounts), window.peerCount, capacity, capacity+1)
 	}
+
+	rl.gossipPeers["mail-7.example.test"] = now.Add(-2 * time.Minute)
+	report("mail-new.example.test", 3)
+	if _, retained := window.peerCounts["mail-7.example.test"]; retained {
+		t.Error("expired peer contribution survived")
+	}
+	if got := window.peerCounts["mail-new.example.test"].count; got != 3 {
+		t.Errorf("new peer count after cleanup = %d, want 3", got)
+	}
 }
 
 func TestDistributedTrackerKeepsCurrentPeersAtCapacity(t *testing.T) {
@@ -87,5 +105,14 @@ func TestDistributedTrackerKeepsCurrentPeersAtCapacity(t *testing.T) {
 	}
 	if got := dt.peerConnections["mail-0.example.test"].TotalCount; got != 2 {
 		t.Errorf("current peer count = %d, want 2", got)
+	}
+
+	dt.peerConnections["mail-7.example.test"].UpdatedAt = now.Add(-6 * time.Minute)
+	report("mail-new.example.test", 3)
+	if _, retained := dt.peerConnections["mail-7.example.test"]; retained {
+		t.Error("expired peer survived")
+	}
+	if state := dt.peerConnections["mail-new.example.test"]; state == nil || state.TotalCount != 3 {
+		t.Errorf("new peer was not tracked after cleanup: %+v", state)
 	}
 }

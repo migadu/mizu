@@ -31,4 +31,7 @@ func TestVectorClockKeepsLocalAndKnownEntriesAtCapacity(t *testing.T) {
 	if got := clock.GetLocalClock(); got != 3 {
 		t.Errorf("local clock = %d, want 3", got)
 	}
+	if got := clock.Compare(known); got != 0 {
+		t.Errorf("full clock comparison = %d, want a timestamp tiebreak", got)
+	}
 }

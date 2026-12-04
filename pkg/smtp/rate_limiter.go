@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"log/slog"
+	"migadu/mizu/pkg/cluster"
 	"migadu/mizu/pkg/concurrency"
 	"migadu/mizu/pkg/config"
 )
@@ -33,6 +34,13 @@ type RateLimiterCluster interface {
 // far exceeds every configured dimension limit well below this ceiling.
 const maxGossipCount = 1_000_000
 
+const (
+	maxRateLimitWindows = 100_000
+	// Keep the same 10% headroom as a local eviction pass so peer-only
+	// windows cannot immediately consume the space cleared for local work.
+	maxGossipRateLimitWindows = maxRateLimitWindows - maxRateLimitWindows/10
+)
+
 // RateLimiter implements a multi-dimensional sliding window rate limiter with memberlist gossip sync.
 // It tracks connection attempts across multiple configurable dimensions (e.g., IP, FROM, TO, combinations).
 type RateLimiter struct {
@@ -40,6 +48,7 @@ type RateLimiter struct {
 	enabled        bool
 	dimensions     []dimensionTracker           // Configured rate limit dimensions
 	windows        map[string]*connectionWindow // composite key -> connection window with local/peer counts
+	gossipPeers    map[string]time.Time         // peer -> time of its last accepted batch
 	gossipEnabled  bool
 	gossipInterval time.Duration
 	// whitelist holds the current exemption set (IPs, domains, senders). It is
@@ -234,6 +243,10 @@ func (rl *RateLimiter) CheckRateLimit(sessionCtx SessionContext) error {
 		// Get or create window for this composite key
 		window, exists := rl.windows[windowKey]
 		if !exists {
+			if len(rl.windows) >= maxRateLimitWindows {
+				// Keep a reserve for local work by evicting in batches.
+				rl.proactiveEvictWindows(maxRateLimitWindows - 1)
+			}
 			window = &connectionWindow{
 				localCount:  0,
 				peerCount:   0,
@@ -254,14 +267,15 @@ func (rl *RateLimiter) CheckRateLimit(sessionCtx SessionContext) error {
 		}
 
 		// Check if adding this connection would exceed the limit (local + peer counts)
-		totalCount := window.localCount + window.peerCount
+		localCount, peerCount := window.localCount, window.peerCount
+		totalCount := localCount + peerCount
 		if totalCount >= dim.limit {
 			rl.mu.Unlock()
 			rl.logger.Warn("Rate limit exceeded",
 				"dimension", dim.name,
 				"composite_key", compositeKey,
-				"local_count", window.localCount,
-				"peer_count", window.peerCount,
+				"local_count", localCount,
+				"peer_count", peerCount,
 				"total", totalCount,
 				"limit", dim.limit,
 				"window", dim.window)
@@ -437,46 +451,64 @@ func (rl *RateLimiter) handleGossipMessage(data []byte) {
 // disable limiting) and absurdly large counts (which could deny a victim key or
 // overflow the sum) are rejected, and unattributed batches are ignored.
 func (rl *RateLimiter) MergeGossipData(data []RateLimitData) {
-	if !rl.gossipEnabled {
+	if !rl.gossipEnabled || len(data) == 0 || len(data) > maxRateLimitWindows {
 		return
 	}
+
+	// Read membership before taking the limiter lock. Some callers only
+	// provide the broadcast interface, for which the startup budget suffices.
+	members := 0
+	if c, ok := rl.cluster.(interface{ NumMembers() int }); ok {
+		members = c.NumMembers()
+	}
+	capacity := cluster.PeerStateCapacity(members)
 
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
 	now := time.Now()
-	maxWindow := rl.getMaxWindow()
+	cutoff := now.Add(-rl.getMaxWindow())
+	rl.expireGossipPeers(cutoff)
+	if rl.gossipPeers == nil {
+		rl.gossipPeers = make(map[string]time.Time)
+	}
 
-	// Identify the peer(s) reporting in this batch so we can replace only their
-	// contribution across all windows.
 	reportingNodes := make(map[string]bool)
 	for _, item := range data {
-		if item.NodeID != "" && item.NodeID != rl.nodeID {
-			reportingNodes[item.NodeID] = true
-		}
-	}
-	for _, window := range rl.windows {
-		for nodeID := range reportingNodes {
-			delete(window.peerCounts, nodeID)
-		}
-	}
-
-	// Apply the reported (and validated) counts, attributed to their source node.
-	for _, item := range data {
-		if now.Sub(item.ReportedAt) > maxWindow {
-			continue // Stale
-		}
-		if item.NodeID == "" || item.NodeID == rl.nodeID {
-			continue // Unattributable, or our own count echoed back
+		if item.NodeID == "" || item.NodeID == rl.nodeID || item.ReportedAt.Before(cutoff) {
+			continue
 		}
 		if item.Count < 0 || item.Count > maxGossipCount {
 			rl.logger.Warn("Rejecting out-of-range rate-limit gossip count",
 				"composite_key", item.CompositeKey, "count", item.Count, "node", item.NodeID)
 			continue
 		}
+		if _, known := rl.gossipPeers[item.NodeID]; !known && len(rl.gossipPeers) >= capacity {
+			continue
+		}
+		rl.gossipPeers[item.NodeID] = now
+		reportingNodes[item.NodeID] = true
+	}
 
+	if len(reportingNodes) == 0 {
+		return
+	}
+
+	// Replace every accepted peer's contribution, including keys absent from
+	// its latest snapshot. Walk retained contributions once per merge.
+	for _, window := range rl.windows {
+		rl.pruneGossipContributions(window, cutoff, reportingNodes)
+	}
+
+	for _, item := range data {
+		if !reportingNodes[item.NodeID] || item.Count < 0 || item.Count > maxGossipCount || item.ReportedAt.Before(cutoff) {
+			continue
+		}
 		window, exists := rl.windows[item.CompositeKey]
 		if !exists {
+			if item.Count == 0 || len(rl.windows) >= maxGossipRateLimitWindows {
+				continue
+			}
 			window = &connectionWindow{
 				windowStart: item.WindowStart,
 				lastUpdate:  now,
@@ -484,24 +516,35 @@ func (rl *RateLimiter) MergeGossipData(data []RateLimitData) {
 			}
 			rl.windows[item.CompositeKey] = window
 		}
-		if window.peerCounts == nil {
-			window.peerCounts = make(map[string]peerContribution)
-		}
-		window.peerCounts[item.NodeID] = peerContribution{count: item.Count, reportedAt: item.ReportedAt}
-	}
-
-	// Recompute cached peer sums, pruning contributions from peers we haven't
-	// heard from within the window.
-	for _, window := range rl.windows {
-		sum := 0
-		for nodeID, pc := range window.peerCounts {
-			if now.Sub(pc.reportedAt) > maxWindow {
-				delete(window.peerCounts, nodeID)
-				continue
+		window.peerCount += item.Count - window.peerCounts[item.NodeID].count
+		if item.Count == 0 {
+			delete(window.peerCounts, item.NodeID)
+		} else {
+			if window.peerCounts == nil {
+				window.peerCounts = make(map[string]peerContribution)
 			}
-			sum += pc.count
+			window.peerCounts[item.NodeID] = peerContribution{count: item.Count, reportedAt: item.ReportedAt}
 		}
-		window.peerCount = sum
+	}
+}
+
+// expireGossipPeers drops registration for peers that stopped sending updates.
+// The caller holds rl.mu and prunes their contributions in the same pass.
+func (rl *RateLimiter) expireGossipPeers(cutoff time.Time) {
+	for peer, lastSeen := range rl.gossipPeers {
+		if lastSeen.Before(cutoff) {
+			delete(rl.gossipPeers, peer)
+		}
+	}
+}
+
+func (rl *RateLimiter) pruneGossipContributions(window *connectionWindow, cutoff time.Time, replacing map[string]bool) {
+	for nodeID, contribution := range window.peerCounts {
+		_, known := rl.gossipPeers[nodeID]
+		if !known || replacing[nodeID] || contribution.reportedAt.Before(cutoff) {
+			delete(window.peerCounts, nodeID)
+			window.peerCount -= contribution.count
+		}
 	}
 }
 
@@ -539,20 +582,17 @@ func (rl *RateLimiter) cleanup() {
 	now := time.Now()
 	maxWindow := rl.getMaxWindow()
 	staleThreshold := maxWindow * 2 // Keep windows for 2x max window
+	cutoff := now.Add(-maxWindow)
+	rl.expireGossipPeers(cutoff)
 
 	removed := 0
 	for compositeKey, window := range rl.windows {
+		rl.pruneGossipContributions(window, cutoff, nil)
 		// Remove windows that haven't been updated recently and have no counts
 		if window.localCount == 0 && window.peerCount == 0 && now.Sub(window.lastUpdate) > staleThreshold {
 			delete(rl.windows, compositeKey)
 			removed++
 		}
-	}
-
-	// Proactive memory management: if still above threshold, remove oldest windows
-	const maxWindows = 100000 // Maximum number of windows to keep in memory
-	if len(rl.windows) > maxWindows {
-		rl.proactiveEvictWindows(maxWindows)
 	}
 
 	if removed > 0 {
@@ -562,10 +602,9 @@ func (rl *RateLimiter) cleanup() {
 	}
 }
 
-// proactiveEvictWindows evicts oldest windows when memory limit is exceeded
-// This prevents unbounded memory growth under attack scenarios
+// proactiveEvictWindows makes room for local traffic once the window cap is
+// reached. The caller holds rl.mu.
 func (rl *RateLimiter) proactiveEvictWindows(targetSize int) {
-	// Already holding lock from cleanup()
 
 	toEvict := len(rl.windows) - targetSize + (targetSize / 10) // Evict extra 10% for headroom
 	if toEvict <= 0 {
@@ -575,6 +614,7 @@ func (rl *RateLimiter) proactiveEvictWindows(targetSize int) {
 	// Sort windows by last update time (oldest first)
 	type windowEntry struct {
 		key        string
+		hasLocal   bool
 		lastUpdate time.Time
 	}
 
@@ -582,11 +622,16 @@ func (rl *RateLimiter) proactiveEvictWindows(targetSize int) {
 	for key, window := range rl.windows {
 		entries = append(entries, windowEntry{
 			key:        key,
+			hasLocal:   window.localCount > 0,
 			lastUpdate: window.lastUpdate,
 		})
 	}
 
 	sort.Slice(entries, func(i, j int) bool {
+		// Preserve locally tracked counts ahead of purely remote windows.
+		if entries[i].hasLocal != entries[j].hasLocal {
+			return !entries[i].hasLocal
+		}
 		return entries[i].lastUpdate.Before(entries[j].lastUpdate)
 	})
 
