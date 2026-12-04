@@ -29,8 +29,8 @@ import (
 	"migadu/mizu/pkg/validation"
 
 	"github.com/emersion/go-msgauth/authres"
-	"github.com/emersion/go-smtp"
 	"github.com/migadu/emailutil"
+	"github.com/migadu/go-smtp"
 )
 
 // Session timeouts, in the order they bind.

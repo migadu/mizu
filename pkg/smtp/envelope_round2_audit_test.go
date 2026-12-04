@@ -7,7 +7,7 @@ import (
 	"log/slog"
 	"testing"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 
 	"migadu/mizu/pkg/config"
 )

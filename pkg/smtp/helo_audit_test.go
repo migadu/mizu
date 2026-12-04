@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // Audit A1 (docs/security-audit-todo.md): a control byte in the EHLO argument

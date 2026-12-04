@@ -7,7 +7,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 func TestMaxRecipientsPerMessage(t *testing.T) {

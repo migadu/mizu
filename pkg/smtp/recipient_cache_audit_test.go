@@ -12,7 +12,7 @@ import (
 
 	"migadu/mizu/pkg/config"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // Audit B15 (docs/security-audit-todo.md): a delivery 403 means "this

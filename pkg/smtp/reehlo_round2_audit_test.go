@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/emersion/go-sasl"
-	gosmtp "github.com/emersion/go-smtp"
+	gosmtp "github.com/migadu/go-smtp"
 )
 
 // reehloSession is the smallest session that requires AUTH before MAIL, the

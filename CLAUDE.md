@@ -922,10 +922,14 @@ deliveryCfg := serverCfg.Delivery
 - Module path: `migadu/mizu`
 - Go version: 1.25.0
 - Key dependencies:
-  - `emersion/go-smtp` - SMTP protocol implementation, replaced with the
-    `github.com/migadu/go-smtp` fork in go.mod (relay-specific behavior:
-    no line-length limit during DATA, session re-creation on re-EHLO,
-    STARTTLS hardening)
+  - `github.com/migadu/go-smtp` - SMTP protocol implementation, a hard
+    fork of `emersion/go-smtp` under its own module path since v1.0.0:
+    imported as `github.com/migadu/go-smtp` and required by tag, with no
+    `replace` (relay-specific behavior: no line-length limit during DATA,
+    session re-creation on re-EHLO, STARTTLS hardening). Pin a tag that
+    exists on the fork: a `replace` to a tag later deleted from GitHub
+    builds only where proxy.golang.org still has it cached, and not at all
+    with `GOPRIVATE=github.com/migadu/*`.
   - `emersion/go-message` - message parsing, replaced with the
     `github.com/migadu/go-message` fork in go.mod (currently identical to
     upstream; pinned for org ownership). Note: `go get -u` does not update

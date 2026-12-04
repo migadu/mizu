@@ -10,7 +10,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 	"golang.org/x/crypto/bcrypt"
 
 	"migadu/mizu/pkg/config"

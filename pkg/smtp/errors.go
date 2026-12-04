@@ -3,7 +3,7 @@ package smtp
 import (
 	"errors"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // Common SMTP server errors
