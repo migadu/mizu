@@ -715,7 +715,6 @@ func (c *Cluster) NotifyUpdate(node *memberlist.Node) {
 
 // --- Helper Types ---
 
-// broadcast implements memberlist.Broadcast
 type logWriter struct {
 	logger *slog.Logger
 }
