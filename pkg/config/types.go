@@ -173,7 +173,7 @@ type ServerLimitsConfig struct {
 
 // ServerValidationConfig holds message validation settings (applies to both relay and submission)
 type ServerValidationConfig struct {
-	AllowNullSender      bool   `toml:"allow_null_sender"`      // Allow bounce messages with null sender (<>) - typically true for relay, false for submission
+	AllowNullSender      *bool  `toml:"allow_null_sender"`      // Allow bounce messages with null sender (<>) (default: true)
 	MissingHeadersAction string `toml:"missing_headers_action"` // Action for missing Message-ID/Date headers: "reject", "fix", "none" (default: "reject" for submission, "fix" for relay)
 	LoopDetection        *bool  `toml:"loop_detection"`         // Enable mail loop detection by checking Received headers (default: true, set to false to disable)
 	MaxHops              int    `toml:"max_hops"`               // Maximum number of hops (Received headers) before rejecting (default: 30, RFC 5321 recommends 100)
@@ -324,7 +324,7 @@ func (c *ServerDNSChecksConfig) RDNSWhitelistNets() []*net.IPNet {
 
 // ServerJunkConfig holds junk/spam detection configuration
 type ServerJunkConfig struct {
-	RejectNullSender bool     `toml:"reject_null_sender"` // Reject bounce messages (<>)
+	RejectNullSender bool     `toml:"reject_null_sender"` // Legacy option. Use server.validation.allow_null_sender = false.
 	CheckHeaders     []string `toml:"check_headers"`      // Headers that mark email as junk
 	ApplyAction      string   `toml:"apply_action"`       // Action when junk detected: "header", "reject", "warn", "subject"
 	SubjectPattern   string   `toml:"subject_pattern"`    // Subject pattern for "subject" action (e.g., "[spam] %s")

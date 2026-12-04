@@ -379,7 +379,7 @@ Key packages:
   - **"reject"** (default for submission): Reject emails missing Date or Message-ID headers
   - **"fix"** (default for relay): Add missing headers before forwarding
   - **"none"**: Allow through without modification
-- `allow_null_sender`: Allow bounce messages with null sender `<>` (typically false for submission, true for relay)
+- `allow_null_sender` allows a null reverse-path `<>` by default. Set it to `false` to refuse null senders. The legacy `[server.junk]` `reject_null_sender = true` continues to require refusal.
 
 **Injected Headers Configuration:**
 - Per-server `[[server]]` toggles for the X-Mizu-* headers added before

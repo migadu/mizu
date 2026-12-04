@@ -25,7 +25,7 @@ Mizu is a production-ready, high-performance SMTP relay server designed for reli
   - **Submission mode**: Reject malformed messages missing required headers (Message-ID, Date)
   - **Relay mode**: Automatically fix missing headers before forwarding
   - **Configurable**: Choose "reject", "fix", or "none" per server via `[server.validation]`
-- **Null Sender Control**: Configurable acceptance of bounce messages with null sender `<>`
+- **Null Sender Control** allows bounce messages with a null sender `<>` by default. Set `[server.validation]` `allow_null_sender = false` to refuse them. The server now enforces an existing `false` value. The legacy setting `[server.junk]` `reject_null_sender = true` also refuses them, including when `allow_null_sender = true`.
 - **Custom DNS Resolvers** to globally use providers like Cloudflare or Google.
 
 ### 🛡️ DoS Protection & Rate Limiting
