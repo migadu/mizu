@@ -256,7 +256,7 @@ func TestConnectionTracker_MemoryLeak(t *testing.T) {
 // TestConnectionTracker_ReaperForceRelease verifies that the reaper
 // automatically force-releases connections that exceed MaxConnectionDuration.
 // This prevents connection leaks from panics, half-open TCP connections,
-// or go-smtp edge cases (like re-EHLO without Logout).
+// or go-smtp edge cases.
 func TestConnectionTracker_ReaperForceRelease(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
 		Level: slog.LevelDebug,

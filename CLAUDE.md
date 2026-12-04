@@ -208,6 +208,25 @@ Key packages:
      `ConnLease`s held by the session: the reaper may take a slot, after which
      the session's own release is a no-op (never release by address when a
      lease is at hand)
+   - **One session, one lease per connection; a repeated HELO/EHLO keeps it.**
+     go-smtp v1.0.3 calls `NewSession` for a repeated greeting with the old
+     session still installed (`Conn.Session()`): returning it keeps it (go-smtp
+     calls `Reset`, not `Logout`), a different session replaces it only on
+     success (go-smtp then logs the old one out), and a refusal leaves it
+     installed with its transaction. `NewSession` returns its own `*Session`
+     (`greetAgain`): no second lease, no rate-limit charge, no DNSBL / rDNS /
+     reputation, and neither the lease's age (`max_connection_duration`) nor
+     `sessionDeadline` restarts; only the shutdown check applies, and the new
+     name is checked at MAIL FROM like a first one (before AUTH: after AUTH
+     go-smtp keeps the session without calling `NewSession`, and a name an
+     earlier MAIL FROM recorded stays). **`NewSession` must never
+     log out `c.Session()`**: the old fork did that itself before calling
+     `NewSession`, and the leftover eager logout made a refused greeting leave
+     a logged-out session in place (lease, `ActiveSessionsWg` slot and active
+     count given back, MAIL still 250). STARTTLS is the one handover: go-smtp
+     logs the session out and the EHLO after it opens a new session, with a
+     new lease and every connect-stage check again. Tests:
+     `pkg/smtp/repeated_greeting_test.go`
    - `DistributedTracker`: Cluster-wide connection tracking via gossip + S3 sync
    - `RateLimiter`: Multi-dimensional rate limiting (IP, FROM, FROM_DOMAIN, TO, TO_DOMAIN, AUTHENTICATED_USER) with optional gossip
 
@@ -870,9 +889,13 @@ telnet localhost 25
 - Each dimension is checked and charged at exactly one SMTP stage, the one its
   `unit` names (`RateLimitDimension.EffectiveUnit` in [pkg/config/types.go](pkg/config/types.go),
   `stageForUnit` in [pkg/smtp/rate_limiter.go](pkg/smtp/rate_limiter.go)):
-  `connections` (charged at the start of `NewSession`, i.e. per HELO/EHLO that
-  opens a session: again after STARTTLS, not after AUTH; keys must all be IP),
-  `messages` (per MAIL FROM; no TO / TO_DOMAIN key), `recipients` (per RCPT
+  `connections` (charged in `NewSession` when a greeting opens a session: a
+  connection's first HELO/EHLO and the one after STARTTLS, so a STARTTLS
+  connection costs 2; a repeated greeting keeps its session and costs nothing,
+  before AUTH or after; the charge is made when the greeting passes the rate
+  limit, so one refused later in `NewSession` by the connection limit, rDNS or
+  reputation still counts; keys must all be IP), `messages` (per MAIL FROM; no
+  TO / TO_DOMAIN key), `recipients` (per RCPT
   TO; any keys). Omitted, the unit is `recipients` when a key is TO or
   TO_DOMAIN and `messages` otherwise: **an IP-only dimension counts messages,
   not connections** (it counted greetings before, so one connection could send
@@ -889,7 +912,9 @@ telnet localhost 25
   the stage (a refused greeting, MAIL FROM or RCPT TO), counts once in
   `SMTPMessagesRejected` (`mizu_smtp_messages_rejected_total`) with reason
   `rate_limit`. Tests:
-  `pkg/smtp/rate_limit_unit_test.go`, `pkg/config/rate_limit_unit_test.go`
+  `pkg/smtp/rate_limit_unit_test.go`, `pkg/config/rate_limit_unit_test.go`,
+  and `TestAudit_ConnectionsUnitIsChargedPerSessionNotPerGreeting` (repeated
+  greetings and STARTTLS on the wire)
 - Configured via `smtp.rate_limit.dimensions` array
 
 ## Workflow Orchestration
@@ -1019,7 +1044,8 @@ deliveryCfg := serverCfg.Delivery
     fork of `emersion/go-smtp` under its own module path since v1.0.0:
     imported as `github.com/migadu/go-smtp` and required by tag, with no
     `replace` (relay-specific behavior: no line-length limit during DATA,
-    session re-creation on re-EHLO, STARTTLS hardening). Pin a tag that
+    a repeated EHLO may keep its session (see Connection Tracking), STARTTLS
+    hardening). Pin a tag that
     exists on the fork: a `replace` to a tag later deleted from GitHub
     builds only where proxy.golang.org still has it cached, and not at all
     with `GOPRIVATE=github.com/migadu/*`.

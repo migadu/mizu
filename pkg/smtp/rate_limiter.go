@@ -111,12 +111,14 @@ type SessionContext struct {
 //	messages    -> StageMail   (the default, unless a key is TO or TO_DOMAIN)
 //	recipients  -> StageRcpt   (the default for TO / TO_DOMAIN keys)
 //
-// StageConnect is asked in Backend.NewSession, which go-smtp calls for every
-// HELO/EHLO that opens a session: the first greeting, a repeated one before
-// AUTH, and the one a client must send again after STARTTLS or XCLIENT. A
-// greeting repeated after a successful AUTH keeps its session and is not
-// asked. So "connections" counts those greetings: a STARTTLS client is
-// charged twice per TCP connection.
+// StageConnect is asked in Backend.NewSession when a greeting opens a session:
+// the connection's first HELO/EHLO, and the one a client must send again after
+// STARTTLS or XCLIENT, where go-smtp has logged the session out. A repeated
+// greeting keeps its session and is not asked, before AUTH or after. So
+// "connections" counts sessions: one per TCP connection, two for a STARTTLS
+// client. The charge is made when the greeting passes the rate limit, before
+// the connection limit, rDNS and reputation run, so a greeting refused by one
+// of those still counts.
 type RateLimitStage int
 
 const (

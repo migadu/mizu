@@ -232,21 +232,38 @@ type Authenticator interface {
 	SenderIdentity(authenticatedUser string) string
 }
 
-// EHLO/HELO is called for the HELO/EHLO command.
-// This implements the optional smtp.EHLOBackend interface
-func (be *Backend) EHLO(hostname string) error {
-	// This is called by go-smtp when EHLO is received
-	// We don't do validation here as it's done in the session
-	return nil
-}
-
-// NewSession is called when a new SMTP session is started.
-// It performs initial validation (blacklists, reverse DNS) before creating a session.
+// NewSession is called by go-smtp for a HELO/EHLO that needs a session;
+// c.Hostname() is the name the greeting proposes. A new session is created only
+// after the connection's checks (shutdown, rate limit, connection limit, DNSBL,
+// reverse DNS, reputation).
+//
+// go-smtp (github.com/migadu/go-smtp v1.0.3, Backend.NewSession) also calls it
+// for a repeated greeting, with the connection's session still installed
+// (c.Session()). Returning that session keeps it: go-smtp calls Reset instead
+// of Logout. A different session replaces it only on success, and go-smtp
+// then logs the old one out itself; an error refuses the greeting and leaves
+// the old session installed, with its transaction and its greeting. So
+// NewSession never logs out c.Session(): after a refusal, that session would
+// go on answering MAIL and RCPT with its connection slot, ActiveSessionsWg
+// slot and context already given back. A session of its own it returns, to be
+// kept (greetAgain).
+//
+// STARTTLS (and XCLIENT) logs the session out and forgets the greeting, so the
+// greeting that must follow finds no session and gets a new one. After a
+// successful AUTH, go-smtp keeps the session across greetings without calling
+// NewSession.
 func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
-	// Check if server is shutting down
+	prev := c.Session()
+
+	// Check if server is shutting down. This is the one check a repeated
+	// greeting gets; refused, it leaves the session as it was.
 	select {
 	case <-be.ShutdownChan:
-		be.Logger.Info("Server shutting down - rejecting new connection")
+		if prev != nil {
+			be.Logger.Info("Server shutting down - refusing a repeated greeting")
+		} else {
+			be.Logger.Info("Server shutting down - rejecting new connection")
+		}
 		return nil, &smtp.SMTPError{
 			Code:         421,
 			EnhancedCode: smtp.EnhancedCode{4, 3, 2},
@@ -256,24 +273,16 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 		// Continue with session creation
 	}
 
-	// If the client sends EHLO/HELO multiple times on the same connection (e.g. after
-	// STARTTLS fails or due to a misbehaving client), the go-smtp library calls NewSession
-	// again without calling Logout on the previous session first. Release the old session's
-	// connection slot now to prevent the counter from leaking.
-	if prev := c.Session(); prev != nil {
-		// We must cast to *Session to access our custom Logout method if needed,
-		// but since Session interface has Logout, we can just call it.
-		// However, we need to be careful about what Logout does.
-		// Our Logout releases the connection slot.
-		if err := prev.Logout(); err != nil {
-			be.Logger.Error("Failed to logout previous session", "error", err)
-		}
-		// Explicitly set the session to nil on the connection to prevent double-logout
-		// or other issues if go-smtp tries to use it later (though it shouldn't).
-		// Note: go-smtp doesn't expose a SetSession method on Conn interface,
-		// but we are in NewSession which is called by go-smtp, and it will overwrite
-		// the session on the connection after this function returns successfully.
+	// A repeated greeting keeps this connection's session, and with it the
+	// connection slot, the ActiveSessionsWg slot and the budgets it holds:
+	// nothing below runs again for the connection.
+	if s, ok := prev.(*Session); ok && s.conn == c {
+		s.greetAgain(c.Hostname())
+		return s, nil
 	}
+	// Any other session on the connection (this backend makes none) is
+	// replaced below. go-smtp logs it out once the replacement is installed,
+	// and keeps it untouched if the greeting is refused.
 
 	// Extract IP without port for all subsequent operations
 	remoteAddrWithPort := c.Conn().RemoteAddr().String()
@@ -597,8 +606,9 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 				// Check hostname whitelist (PTR suffix match)
 				if !isWhitelisted && ptrRecord != "" && len(be.ServerConfig.Reputation.WhitelistHosts) > 0 {
 					fwdCtx, fwdCancel := context.WithTimeout(context.Background(), time.Duration(be.GlobalConfig.DNS.TimeoutSeconds)*time.Second)
-					// Cached when possible: this runs on every EHLO from the
-					// highest-volume (whitelisted) senders.
+					// Cached when possible: this runs on every greeting that
+					// opens a session (a connection's first, and the one after
+					// STARTTLS) from the highest-volume (whitelisted) senders.
 					lookupHost := be.DNSResolver.LookupHost
 					if be.DNSCache != nil {
 						lookupHost = be.DNSCache.LookupHost
@@ -909,8 +919,36 @@ func (s *Session) serverType() string {
 	return "unknown"
 }
 
-// Helo is called for the HELO/EHLO command.
-// RFC 5321 requires this to be the first command in an SMTP session.
+// greetAgain readies s for a repeated HELO/EHLO on its connection that keeps
+// it: NewSession returns s, and go-smtp then calls Reset, which ends any
+// transaction (from, to, the per-message results, commandState back to after
+// HELO) and rotates the trace ID. Everything else NewSession set up belongs to
+// the connection or to the session's life, and stays:
+//
+//   - the peer (remoteAddr, ptr), the transport (conn, netConn, tlsState: only
+//     STARTTLS changes it, and go-smtp logs the session out there), ctx and
+//     the backend's collaborators;
+//   - connLease, the ActiveSessionsWg slot and the active-session count, one
+//     each per connection until Logout. The connect-stage rate limit is not
+//     charged again, and DNSBL, reverse DNS and reputation are not checked
+//     again: they are about the peer;
+//   - sessionDeadline and the lease's age, which the reaper holds against
+//     max_connection_duration: greeting again must not buy more time;
+//   - isAuthenticated and authenticatedUser: go-smtp calls NewSession only
+//     before AUTH.
+//
+// Only the name belongs to the greeting. Session.Mail checks and records the
+// greeting's name when the session has none, so forgetting the old one
+// subjects the new one to the checks a first greeting's name gets, at the same
+// point.
+func (s *Session) greetAgain(hostname string) {
+	s.Logger.Info("Repeated greeting - keeping the session", "hostname", hostname)
+	s.helo = ""
+}
+
+// Helo checks and records a HELO/EHLO name. go-smtp answers HELO/EHLO itself
+// and never calls it (Session.Mail checks the greeting's name at MAIL FROM);
+// only tests call it.
 func (s *Session) Helo(hostname string) error {
 	// Set timeout for this command
 	if err := s.setCommandTimeout(ProcessingTimeout); err != nil {
@@ -1014,8 +1052,8 @@ func (s *Session) rejectEnvelopeControlBytes(command, address string) error {
 }
 
 // validateHeloHostname checks a HELO/EHLO hostname for security issues.
-// This is called both from the explicit Helo() handler and from the Mail()
-// fallback path when go-smtp handles EHLO internally.
+// Session.Mail calls it for the greeting's name at MAIL FROM (go-smtp answers
+// HELO/EHLO itself); Session.Helo, which only tests call, does too.
 func (s *Session) validateHeloHostname(hostname string) error {
 	// Reject if HELO claims to be our own hostname or a subdomain (spoofing attempt)
 	// Case-insensitive check for robustness.
@@ -1200,12 +1238,16 @@ func (s *Session) Mail(ctx context.Context, from string, opts *smtp.MailOptions)
 		}
 	}
 
-	// Handle case where go-smtp library processed EHLO internally
+	// go-smtp answers HELO/EHLO itself and never calls Session.Helo, so the
+	// greeting's name is checked and recorded here, at the first MAIL FROM
+	// after the greeting. greetAgain clears it when a repeated greeting keeps
+	// the session, so a new name is checked here too. After AUTH, go-smtp
+	// keeps the session across greetings without calling NewSession, so a
+	// name an earlier MAIL FROM recorded stays.
 	if s.conn != nil {
 		heloHostname := s.conn.Hostname()
 		if heloHostname != "" && s.helo == "" {
-			// EHLO was handled by go-smtp internally — run the same
-			// validation that the explicit Helo() path uses.
+			// The same validation as the explicit Helo() path.
 			if err := s.rejectHeloControlBytes(heloHostname); err != nil {
 				return err
 			}
@@ -2634,13 +2676,15 @@ func (s *Session) Reset() {
 	}
 }
 
-// Logout is called when the session ends.
-// It is idempotent: calling it more than once is safe and only the first call
-// performs cleanup. This is important because NewSession may call prev.Logout()
-// when a client re-issues EHLO, and go-smtp may also call Logout when the
-// connection closes. Without idempotency the second call would double-release
-// the connection tracker slot (leaking negative counts) and call
-// sessionsWg.Done() twice (causing a panic).
+// Logout is called when the session ends. go-smtp calls it once for each
+// session it installed - at QUIT or when the connection closes, at STARTTLS or
+// XCLIENT, or when a repeated greeting replaces the session (not when the
+// greeting keeps it, as NewSession arranges: greetAgain) - and once for a
+// session NewSession returned after the connection was already closed, which
+// it could not install. Nothing in Mizu calls it. It gives back the connection slot, the ActiveSessionsWg slot and
+// the active-session count, and cancels the session context.
+// It is idempotent: only the first call performs cleanup, so a second call can
+// never release the slot again or call sessionsWg.Done() twice (a panic).
 func (s *Session) Logout() error {
 	s.logoutOnce.Do(func() {
 		// Ensure connection is always released even if something panics.
