@@ -399,6 +399,17 @@ throwaway test; "trace" = reviewer's code trace only, not re-checked.
   `TestDeliver_EnvelopeToToggle`, `TestMultipleRecipients_*`,
   `TestAudit_Delivery404IsCachedOnlyForASingleRecipient`, mailqueuer
   `TestProcessDelivery_PrependsEnvelopeToHeader`.
+  Since the PR #29 review, a 404 or 403 for a POST with several recipients is
+  a 451 (it names none of them), and the recipient cache is read at RCPT TO
+  only, refusing that recipient alone; an address recipient validation
+  accepted is not looked up (a peer can gossip a cleared entry back). Tests:
+  `TestAudit_CachedUnknownRecipientIsRefusedAtRcpt`,
+  `TestAudit_RecipientCacheIsNotReadAtDelivery`,
+  `TestAudit_ValidatedRecipientIsNotRefusedByTheRecipientCache`,
+  `TestAudit_ValidatedRecipientIsNotRefusedByAnEntryGossipedBack`,
+  `TestAudit_Delivery403ForSeveralRecipientsIsTemporary`,
+  `TestAudit_PerRecipientDelivery404Or403IsPermanent` (every POST of the
+  default mode has one recipient, so its 404 or 403 keeps its verdict).
   **Rollout:** deploy mailqueuer, then set `enable_envelope_to_header: false`
   for the mizu groups in the inventory. Until then C9 (duplicates / false
   bounce on a partial failure) is unchanged.
@@ -429,6 +440,8 @@ Code review of the uncommitted tree; fixed:
   key. Tests: `TestAudit_*KeysIPv6ByPrefix`.
 - [x] Delivery 403 is a permanent 550 on every server, not only with the
   recipient cache on. Test: `TestAudit_Delivery403IsPermanentWithoutRecipientCache`.
+  For a POST with one recipient: since the PR #29 review a 403 for several is
+  a 451 (C9).
 
 Left open by the review:
 

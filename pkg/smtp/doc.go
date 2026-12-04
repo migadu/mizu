@@ -83,7 +83,9 @@
 //
 //	Connection Tracking: Share connection state via gossip + S3
 //	Rate Limiting: Cluster-wide rate limit enforcement
-//	Recipient Caching: Cache backend responses (404/403) across cluster
+//	Recipient Caching: Cache and gossip delivery 404s for one-recipient
+//	  requests; that recipient is refused at RCPT TO until the entry expires,
+//	  unless recipient validation accepts it. 403s are never cached
 //	Stats Sync: Share reputation data via S3
 //
 // # Graceful Shutdown

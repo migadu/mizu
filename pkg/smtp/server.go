@@ -1583,6 +1583,7 @@ func (s *Session) Rcpt(ctx context.Context, to string, opts *smtp.RcptOptions) e
 	}
 
 	// Perform recipient validation if enabled
+	validated := false
 	if s.recipientValidator != nil && s.serverConfig.RecipientValidation.Enabled {
 		cmdCtx, cancel := s.commandContext(ctx)
 		result, err := s.recipientValidator.ValidateWithContext(cmdCtx, s.remoteAddr, s.ptr, s.helo, s.from, to)
@@ -1621,15 +1622,28 @@ func (s *Session) Rcpt(ctx context.Context, to string, opts *smtp.RcptOptions) e
 		}
 
 		s.Logger.Info("Recipient validation passed", "to", to)
+		validated = true
 
-		// Clear any stale delivery cache entry for this recipient.
-		// The delivery recipient cache (distTracker) caches 404/403 responses from
-		// the delivery endpoint. If the recipient validation endpoint just confirmed
-		// the recipient exists, any cached 404/403 is stale and must be removed to
-		// prevent deliverSynchronous() from rejecting the message based on outdated data.
+		// The delivery recipient cache (distTracker) holds addresses the
+		// delivery endpoint answered 404 for. Validation has just confirmed
+		// this one exists, so an entry for it is stale. Removing it stops
+		// this node gossiping it.
 		if s.distTracker != nil {
 			s.distTracker.ClearRecipientCache(to)
 		}
+	}
+
+	// A recipient the delivery endpoint answered 404 for within the recipient
+	// cache TTL (here or, by gossip, on another node) is refused here, for
+	// that recipient alone: the other recipients and the DATA that follows
+	// are unaffected. The cache is read nowhere else; it used to be read at
+	// delivery, where the one reply to DATA refused the message for every
+	// recipient. An address that recipient validation accepted is not looked
+	// up: validation is authoritative, and a peer that never heard of the
+	// clear above can gossip the entry straight back.
+	if !validated && s.distTracker != nil && s.distTracker.IsRecipientCached(to) {
+		s.Logger.Info("Rejecting RCPT TO - recipient not found (cached)", "to", to)
+		return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 1, 1}, Message: "Recipient not found"}
 	}
 
 	// Add recipient only after all checks pass
@@ -2078,7 +2092,7 @@ func (s *Session) performPreDeliveryChecks(ctx context.Context, rawEmail string)
 
 // deliverMessage attempts to post the email to the destination endpoint.
 // It translates delivery errors into appropriate SMTP temporary or permanent failure codes.
-// It also checks the recipient cache before attempting delivery and caches 404/403 responses.
+// A 404 for a request with one recipient is cached (deliverRequest); the cache is read at RCPT TO.
 func (s *Session) deliverMessage(ctx context.Context, rawEmail string) error {
 	// Step 1: Inject Received and X-Mizu-* headers
 	// This must happen BEFORE ARC signing so the signature covers these headers
@@ -2182,6 +2196,13 @@ func (s *Session) deliverMessage(ctx context.Context, rawEmail string) error {
 // comma-separated). That is all-or-nothing as far as the sender can tell; the
 // backend publishes per recipient, and a retry of a partly published request
 // publishes only what is missing. The shared body carries no X-Envelope-To.
+// A 404 or a 403 for that request is permanent only when it carried a single
+// recipient; with several it names none of them and is a temporary failure
+// (see deliverRequest).
+//
+// In both modes the recipient cache is read only at RCPT TO (Session.Rcpt),
+// where a refusal is for that recipient alone; read here, it would fail the
+// delivery for all of them.
 //
 // A sender-supplied X-Envelope-To never gets through in either mode, or it
 // would stand as the envelope recipient.
@@ -2201,19 +2222,19 @@ func (s *Session) deliverSynchronous(ctx context.Context, signedEmail string) er
 }
 
 // deliverRequest sends one delivery request for the given recipients and maps
-// its failure to an SMTP reply.
+// its failure to an SMTP reply. That reply answers DATA, so it stands for
+// every recipient of the message:
+//
+//   - 413 is 552 5.3.4 and 422 is ErrInvalidRecipient, whatever the request
+//     carried.
+//   - 404 and 403 are verdicts on the request, and name a recipient only when
+//     the request carried one. Then a 404 is 550 5.1.1 and is cached against
+//     that recipient (only with a distributed tracker and a recipient cache
+//     TTL; otherwise it is 451), and a 403 is 550 5.7.1, never cached. For a
+//     request with several recipients either one is 451: a permanent reply
+//     would refuse the message for recipients the backend has nothing against.
+//   - Anything else is 451, so the sender's MTA retries.
 func (s *Session) deliverRequest(ctx context.Context, email string, recipients []string) error {
-	// A recipient the backend recently reported as unknown fails the request
-	// before anything is sent (only with distributed tracking enabled).
-	if s.distTracker != nil {
-		for _, recipient := range recipients {
-			if s.distTracker.IsRecipientCached(recipient) {
-				s.Logger.Info(fmt.Sprintf("Recipient %s found in cache: recipient not found (cached)", recipient))
-				return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 1, 1}, Message: "Recipient not found"}
-			}
-		}
-	}
-
 	err := poster.PostEmailToDestinationWithContext(
 		ctx,
 		email,
@@ -2244,12 +2265,22 @@ func (s *Session) deliverRequest(ctx context.Context, email string, recipients [
 				}
 			}
 
-			if httpErr.IsRecipientNotFound() && s.distTracker != nil && s.distTracker.recipientCacheTTL > 0 {
-				// The verdict is for the request. It can be pinned on a
-				// recipient - and cached - only when there was just one.
-				if len(recipients) == 1 {
-					s.distTracker.CacheRecipientNotFound(recipients[0])
-				}
+			// A 404 or a 403 is a verdict on the request. It can be pinned on
+			// a recipient only when there was just one, as there always is
+			// unless enable_envelope_to_header is off. With several, the
+			// reply would refuse the message for all of them, including those
+			// the backend has nothing against: it falls through to the 451.
+			oneRecipient := len(recipients) == 1
+			if !oneRecipient && (httpErr.IsRecipientNotFound() || httpErr.IsRecipientBlocked()) {
+				s.Logger.Warn("Backend refused a request for several recipients; the verdict cannot be attributed to one of them, answering 451",
+					"status", httpErr.StatusCode,
+					"recipients", len(recipients))
+			}
+
+			// Cached, so the next RCPT TO for this address is refused there,
+			// for that recipient alone (Session.Rcpt).
+			if oneRecipient && httpErr.IsRecipientNotFound() && s.distTracker != nil && s.distTracker.recipientCacheTTL > 0 {
+				s.distTracker.CacheRecipientNotFound(recipients[0])
 				return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 1, 1}, Message: "Recipient not found"}
 			}
 
@@ -2257,7 +2288,7 @@ func (s *Session) deliverRequest(ctx context.Context, email string, recipients [
 			// is answered permanently but never cached: the next sender to
 			// the same recipient must get its own verdict. It does not depend
 			// on the recipient cache being enabled.
-			if httpErr.IsRecipientBlocked() {
+			if oneRecipient && httpErr.IsRecipientBlocked() {
 				return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 7, 1}, Message: "Recipient blocked by destination"}
 			}
 
@@ -2273,8 +2304,10 @@ func (s *Session) deliverRequest(ctx context.Context, email string, recipients [
 
 		// Any other delivery failure is treated as temporary so the sender's MTA
 		// retries rather than bouncing the message (zero message loss). Deliberate
-		// backend rejections handled above remain permanent: 413 and 422 always,
-		// 404 and 403 only with a distributed tracker and a recipient cache TTL.
+		// backend rejections handled above remain permanent: 413 and 422 always;
+		// for a request with one recipient, 403 always and 404 only with a
+		// distributed tracker and a recipient cache TTL. A 404 or 403 for a
+		// request with several recipients ends up here.
 		return &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 4, 0}, Message: "Temporary failure, please try again later"}
 	}
 

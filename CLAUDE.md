@@ -414,8 +414,14 @@ Key packages:
     with any backend. Off: ONE POST for the whole message with every recipient
     in `X-Mail-To` (comma-separated), all-or-nothing as far as the sender can
     tell; only for a backend that splits `X-Mail-To` and stamps the header
-    itself (mailqueuer does, at delivery). A sender-supplied `X-Envelope-To`
-    is stripped either way
+    itself (mailqueuer does, at delivery). A 404 or 403 answering a POST with
+    several recipients names none of them, so it is a temporary `451 4.4.0`,
+    not a 550 that bounces the message for all of them; only a POST with one
+    recipient - every POST in the default mode - gets the permanent reply
+    (`deliverRequest`; `TestAudit_Delivery404IsCachedOnlyForASingleRecipient`,
+    `TestAudit_Delivery403ForSeveralRecipientsIsTemporary`,
+    `TestAudit_PerRecipientDelivery404Or403IsPermanent`). A sender-supplied
+    `X-Envelope-To` is stripped either way
   - Any `X-Mizu-*` header the sender supplied is stripped first
     (`stripHeaderPrefix` in `InjectMizuHeaders`), whatever the toggles:
     otherwise, with `enable_auth_results_header` off, mailqueuer would record a
@@ -660,11 +666,25 @@ Key packages:
   - Skipped in `--local` mode, which delivers nowhere (`me@localhost`).
     MAIL FROM is not checked.
   - **Backstop: a 422 at delivery is `553 5.1.3`** (`IsInvalidRecipient`,
-    `deliverToRecipient`), not the catch-all 451, so an ingest rule the RCPT
+    `deliverRequest`), not the catch-all 451, so an ingest rule the RCPT
     check does not mirror cannot start the retry loop again. Not gated on the
-    recipient cache, unlike 404/403. The DATA reply covers the whole message,
-    so a 422 for a later recipient bounces a message the earlier ones already
-    received; the RCPT check is what keeps this path unreachable.
+    recipient cache, unlike a 404, nor on the number of recipients, unlike a
+    404 or 403. The DATA reply covers the whole message, so a 422 for a later
+    recipient bounces a message the earlier ones already received; the RCPT
+    check is what keeps this path unreachable.
+- **A recipient in the delivery recipient cache is refused at RCPT TO** with
+  `550 5.1.1`, for that recipient alone (`Session.Rcpt`). The cache is the
+  distributed tracker's (`distributed.enabled`, `recipient_cache_ttl_seconds`):
+  addresses a one-recipient delivery POST got a 404 for, gossiped.
+  - An address this API accepts is not looked up. Its entry is cleared, but
+    only on this node: a peer still holding it can gossip it straight back.
+  - The cache is read nowhere else. It used to be read again at delivery, so
+    an entry gossiped back between RCPT and DATA refused the message, with the
+    one DATA reply, for every recipient.
+  - Tests: `TestAudit_CachedUnknownRecipientIsRefusedAtRcpt`,
+    `TestAudit_RecipientCacheIsNotReadAtDelivery`,
+    `TestAudit_ValidatedRecipientIsNotRefusedByTheRecipientCache`,
+    `TestAudit_ValidatedRecipientIsNotRefusedByAnEntryGossipedBack`.
 
 **DNS Checks Configuration:**
 - `[server.dns_checks]` section controls connection-time DNS validation

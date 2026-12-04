@@ -133,7 +133,8 @@ type ConnectionSnapshot struct {
 	RecipientCache *RecipientCacheSnapshot `json:"recipient_cache,omitempty"`
 }
 
-// RecipientCacheSnapshot holds cached recipient validation results
+// RecipientCacheSnapshot holds the recipient cache: the addresses a delivery
+// request with one recipient got a 404 for, each with its expiry.
 type RecipientCacheSnapshot struct {
 	NotFound map[string]time.Time `json:"not_found,omitempty"` // email -> expiry (404 responses)
 }
@@ -145,7 +146,7 @@ type DistributedConfig struct {
 	GossipInterval    time.Duration  // How often to broadcast (default: 5s)
 	S3SyncInterval    time.Duration  // S3 sync interval (default: 30s)
 	GlobalMaxPerIP    int            // Global per-IP limit across cluster
-	RecipientCacheTTL time.Duration  // How long to cache recipient validation results
+	RecipientCacheTTL time.Duration  // How long a delivery 404 is cached against its recipient
 }
 
 // NewDistributedTracker creates a new distributed connection tracker using memberlist
@@ -362,8 +363,10 @@ func (dt *DistributedTracker) CacheRecipientNotFound(email string) {
 }
 
 // ClearRecipientCache removes a recipient from the "not found" cache.
-// This should be called when a fresh recipient validation confirms the recipient exists,
-// to prevent a stale cached 404 from overriding the validation result.
+// Session.Rcpt calls it when recipient validation confirms the recipient
+// exists, so that this node stops holding and gossiping a stale 404. A peer
+// keeps its own copy and can gossip the entry back at any time, which is why
+// Session.Rcpt does not look up an address validation accepted.
 func (dt *DistributedTracker) ClearRecipientCache(email string) {
 	dt.recipientMu.Lock()
 	defer dt.recipientMu.Unlock()

@@ -632,7 +632,7 @@ type DistributedLimitsConfig struct {
 	GlobalMaxPerIP           int  `toml:"global_max_per_ip"`           // Global max connections per IP across cluster (0 = use local limit only)
 	GossipIntervalSeconds    int  `toml:"gossip_interval_seconds"`     // How often to broadcast in seconds (default: 5)
 	S3SyncIntervalSeconds    int  `toml:"s3_sync_interval_seconds"`    // How often to sync with S3 in seconds (default: 30)
-	RecipientCacheTTLSeconds int  `toml:"recipient_cache_ttl_seconds"` // How long to cache recipient validation results in seconds (default: 900 = 15m)
+	RecipientCacheTTLSeconds int  `toml:"recipient_cache_ttl_seconds"` // How long a delivery 404 is cached against its recipient in seconds; required (>= 60) when distributed is enabled, no default (the example config uses 900 = 15m)
 }
 
 // StorageConfig holds configuration for object storage (S3 or filesystem)

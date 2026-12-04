@@ -40,7 +40,7 @@ Mizu is a production-ready, high-performance SMTP relay server designed for reli
 - **Real-time Reputation Tracking**: Scores IPs and domains to identify bad actors.
 - **Distributed Stats Sync**: Reputation data is shared across the cluster via S3.
 - **Automatic Blocking**: Malicious actors are automatically blocked based on reputation.
-- **Recipient Caching**: Caches backend responses (e.g., 404/403) cluster-wide to reduce redundant checks.
+- **Recipient Caching**: A backend 404 for a one-recipient delivery is cached and gossiped cluster-wide, so that recipient is refused at RCPT TO until the entry expires (unless recipient validation accepts the address); 403s are never cached.
 
 ### 🔄 High Availability & Resilience
 

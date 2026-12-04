@@ -82,16 +82,25 @@
 //
 //	200 OK: Message accepted and processed
 //	202 Accepted: Message queued for processing
-//	404 Not Found: Recipient doesn't exist (permanent failure)
-//	403 Forbidden: Recipient blocked (permanent failure)
+//	404 Not Found: Recipient doesn't exist (permanent failure, see below)
+//	403 Forbidden: Recipient blocked (permanent failure, see below)
 //	429 Too Many Requests: Rate limited (temporary failure)
 //	5xx Server Error: Backend error (temporary failure)
 //
+// A 404 or 403 is permanent only for a request with one recipient in
+// X-Mail-To. A request carries several when the server's
+// enable_envelope_to_header is off; a 404 or 403 for it names none of them,
+// so the SMTP layer answers it as a temporary failure rather than refusing
+// the message for all of them. A one-recipient 404 is permanent only with the
+// recipient cache below, and temporary without it.
+//
 // # Recipient Caching
 //
-// 404 (not found) and 403 (blocked) responses can be cached to avoid
-// repeated backend calls for invalid recipients. The cache is cluster-wide
-// when distributed mode is enabled.
+// With distributed mode enabled, a 404 for a request with one recipient is
+// cached cluster-wide, and the SMTP layer refuses that recipient at RCPT TO
+// until the entry expires, unless recipient validation accepts the address
+// (validation is authoritative). A 403 is never cached: it refuses this
+// delivery (a recipient blocking a sender), not the recipient.
 //
 // # Error Types
 //
