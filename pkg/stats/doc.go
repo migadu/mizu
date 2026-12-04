@@ -90,15 +90,6 @@
 //	max_ip_entries = 100000
 //	max_domain_entries = 50000
 //
-// # Metrics
-//
-// Stats metrics are exposed via Prometheus:
-//
-//	mizu_stats_ip_entries_total: Current number of IP entries
-//	mizu_stats_domain_entries_total: Current number of domain entries
-//	mizu_stats_events_processed_total: Total events processed
-//	mizu_stats_events_dropped_total: Events dropped due to full buffer
-//
 // # Example Usage
 //
 //	// Create stats manager

@@ -1,11 +1,11 @@
 package smtp
 
 import (
-	"io"
-
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"sort"
 	"strings"
@@ -13,9 +13,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"log/slog"
 	"migadu/mizu/pkg/concurrency"
 	"migadu/mizu/pkg/config"
+	"migadu/mizu/pkg/metrics"
 )
 
 // RateLimiterCluster interface allows for testing and abstraction
@@ -201,6 +201,10 @@ func (rl *RateLimiter) whitelistFilesChanged() bool {
 // CheckRateLimit checks if a session has exceeded any configured rate limits
 // Returns nil if allowed, error with dimension name if rate limit exceeded
 func (rl *RateLimiter) CheckRateLimit(sessionCtx SessionContext) error {
+	return rl.checkRateLimit(sessionCtx, nil)
+}
+
+func (rl *RateLimiter) checkRateLimit(sessionCtx SessionContext, m *metrics.Metrics) error {
 	if !rl.enabled || len(rl.dimensions) == 0 {
 		return nil // Rate limiting disabled
 	}
@@ -254,14 +258,19 @@ func (rl *RateLimiter) CheckRateLimit(sessionCtx SessionContext) error {
 		}
 
 		// Check if adding this connection would exceed the limit (local + peer counts)
-		totalCount := window.localCount + window.peerCount
+		localCount, peerCount := window.localCount, window.peerCount
+		totalCount := localCount + peerCount
 		if totalCount >= dim.limit {
 			rl.mu.Unlock()
+			if m != nil {
+				m.RateLimitChecks.WithLabelValues(dim.name, "rejected").Inc()
+				m.RateLimitViolations.WithLabelValues(dim.name).Inc()
+			}
 			rl.logger.Warn("Rate limit exceeded",
 				"dimension", dim.name,
 				"composite_key", compositeKey,
-				"local_count", window.localCount,
-				"peer_count", window.peerCount,
+				"local_count", localCount,
+				"peer_count", peerCount,
 				"total", totalCount,
 				"limit", dim.limit,
 				"window", dim.window)
@@ -272,6 +281,9 @@ func (rl *RateLimiter) CheckRateLimit(sessionCtx SessionContext) error {
 		window.localCount++
 		window.lastUpdate = now
 		rl.mu.Unlock()
+		if m != nil {
+			m.RateLimitChecks.WithLabelValues(dim.name, "allowed").Inc()
+		}
 	}
 
 	return nil

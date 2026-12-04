@@ -8,13 +8,11 @@ import (
 // Metrics holds all Prometheus metrics for the SMTP relay
 type Metrics struct {
 	// SMTP connection metrics (per-server)
-	SMTPConnectionsTotal       *prometheus.CounterVec   // Labels: server_name, server_type
-	SMTPConnectionsActive      *prometheus.GaugeVec     // Labels: server_name, server_type
-	SMTPConnectionsPerIPActive *prometheus.GaugeVec     // Labels: server_name, ip
-	SMTPConnectionDuration     *prometheus.HistogramVec // Labels: server_name, server_type
-	SMTPMessagesReceived       *prometheus.CounterVec   // Labels: server_name, server_type
-	SMTPMessagesRejected       *prometheus.CounterVec   // Labels: server_name, server_type, reason
-	SMTPMessageSize            *prometheus.HistogramVec // Labels: server_name, server_type
+	SMTPConnectionsTotal  *prometheus.CounterVec   // Labels: server_name, server_type
+	SMTPConnectionsActive *prometheus.GaugeVec     // Labels: server_name, server_type
+	SMTPMessagesReceived  *prometheus.CounterVec   // Labels: server_name, server_type
+	SMTPMessagesRejected  *prometheus.CounterVec   // Labels: server_name, server_type, reason
+	SMTPMessageSize       *prometheus.HistogramVec // Labels: server_name, server_type
 
 	// SMTP validation metrics (per-server)
 	SMTPSPFChecks       *prometheus.CounterVec // Labels: server_name, result
@@ -35,34 +33,16 @@ type Metrics struct {
 	CircuitBreakerSuccesses prometheus.Counter
 	CircuitBreakerRejects   prometheus.Counter
 
-	// Connection tracker metrics
-	ConnectionsTrackerTotal prometheus.Gauge
-	ConnectionsTrackerPerIP *prometheus.GaugeVec
-	ConnectionsTrackerLimit prometheus.Gauge
-
 	// Rate limiter metrics
-	RateLimitChecks      *prometheus.CounterVec
-	RateLimitViolations  *prometheus.CounterVec
-	RateLimitWindowCount *prometheus.GaugeVec
-
-	// Stats manager metrics
-	StatsIPEntriesTotal     prometheus.Gauge
-	StatsDomainEntriesTotal prometheus.Gauge
-	StatsEventsProcessed    prometheus.Counter
-	StatsEventsDropped      prometheus.Counter
+	RateLimitChecks     *prometheus.CounterVec
+	RateLimitViolations *prometheus.CounterVec
 
 	// TLS certificate metrics
 	TLSCertExpiry *prometheus.GaugeVec // Labels: domain, key_type
 
 	// Cluster metrics
-	ClusterMembers        prometheus.Gauge
-	ClusterLeader         *prometheus.GaugeVec
-	ClusterGossipMessages *prometheus.CounterVec
-
-	// Recipient cache metrics
-	RecipientCacheHits   *prometheus.CounterVec
-	RecipientCacheMisses prometheus.Counter
-	RecipientCacheSize   *prometheus.GaugeVec
+	ClusterMembers prometheus.Gauge
+	ClusterLeader  *prometheus.GaugeVec
 
 	// Auth rate limiter metrics
 	AuthRateLimitIPBlocks         *prometheus.CounterVec   // Labels: ip
@@ -76,11 +56,9 @@ type Metrics struct {
 	SpamCheckUp prometheus.Gauge // 1 = rspamd reachable, 0 = unreachable
 
 	// DNS cache metrics
-	DNSCacheHits      *prometheus.CounterVec // Labels: record_type
-	DNSCacheMisses    *prometheus.CounterVec // Labels: record_type
-	DNSCacheSize      *prometheus.GaugeVec   // Labels: record_type
-	DNSQueryDuration  *prometheus.HistogramVec
-	DNSResolverErrors *prometheus.CounterVec // Labels: resolver, error_type
+	DNSCacheHits   *prometheus.CounterVec // Labels: record_type
+	DNSCacheMisses *prometheus.CounterVec // Labels: record_type
+	DNSCacheSize   *prometheus.GaugeVec   // Labels: record_type
 }
 
 // New creates and registers all Prometheus metrics
@@ -102,19 +80,6 @@ func New(namespace string) *Metrics {
 			Subsystem: "smtp",
 			Name:      "connections_active",
 			Help:      "Current number of active SMTP connections per server",
-		}, []string{"server_name", "server_type"}),
-		SMTPConnectionsPerIPActive: promauto.NewGaugeVec(prometheus.GaugeOpts{
-			Namespace: namespace,
-			Subsystem: "smtp",
-			Name:      "connections_per_ip_active",
-			Help:      "Current number of active connections per IP address and server",
-		}, []string{"server_name", "ip"}),
-		SMTPConnectionDuration: promauto.NewHistogramVec(prometheus.HistogramOpts{
-			Namespace: namespace,
-			Subsystem: "smtp",
-			Name:      "connection_duration_seconds",
-			Help:      "Duration of SMTP connections in seconds per server",
-			Buckets:   prometheus.DefBuckets,
 		}, []string{"server_name", "server_type"}),
 		SMTPMessagesReceived: promauto.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace,
@@ -223,26 +188,6 @@ func New(namespace string) *Metrics {
 			Help:      "Total number of requests rejected due to open circuit",
 		}),
 
-		// Connection tracker metrics
-		ConnectionsTrackerTotal: promauto.NewGauge(prometheus.GaugeOpts{
-			Namespace: namespace,
-			Subsystem: "connections",
-			Name:      "tracker_total",
-			Help:      "Total number of tracked connections",
-		}),
-		ConnectionsTrackerPerIP: promauto.NewGaugeVec(prometheus.GaugeOpts{
-			Namespace: namespace,
-			Subsystem: "connections",
-			Name:      "tracker_per_ip",
-			Help:      "Number of connections tracked per IP",
-		}, []string{"ip"}),
-		ConnectionsTrackerLimit: promauto.NewGauge(prometheus.GaugeOpts{
-			Namespace: namespace,
-			Subsystem: "connections",
-			Name:      "tracker_limit",
-			Help:      "Maximum allowed connections",
-		}),
-
 		// Rate limiter metrics
 		RateLimitChecks: promauto.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace,
@@ -256,38 +201,6 @@ func New(namespace string) *Metrics {
 			Name:      "violations_total",
 			Help:      "Total number of rate limit violations",
 		}, []string{"dimension"}),
-		RateLimitWindowCount: promauto.NewGaugeVec(prometheus.GaugeOpts{
-			Namespace: namespace,
-			Subsystem: "rate_limit",
-			Name:      "window_count",
-			Help:      "Current count in rate limit window",
-		}, []string{"dimension", "key"}),
-
-		// Stats manager metrics
-		StatsIPEntriesTotal: promauto.NewGauge(prometheus.GaugeOpts{
-			Namespace: namespace,
-			Subsystem: "stats",
-			Name:      "ip_entries_total",
-			Help:      "Total number of IP entries in stats manager",
-		}),
-		StatsDomainEntriesTotal: promauto.NewGauge(prometheus.GaugeOpts{
-			Namespace: namespace,
-			Subsystem: "stats",
-			Name:      "domain_entries_total",
-			Help:      "Total number of domain entries in stats manager",
-		}),
-		StatsEventsProcessed: promauto.NewCounter(prometheus.CounterOpts{
-			Namespace: namespace,
-			Subsystem: "stats",
-			Name:      "events_processed_total",
-			Help:      "Total number of stats events processed",
-		}),
-		StatsEventsDropped: promauto.NewCounter(prometheus.CounterOpts{
-			Namespace: namespace,
-			Subsystem: "stats",
-			Name:      "events_dropped_total",
-			Help:      "Total number of stats events dropped due to full channel",
-		}),
 
 		// TLS certificate metrics
 		TLSCertExpiry: promauto.NewGaugeVec(prometheus.GaugeOpts{
@@ -310,32 +223,6 @@ func New(namespace string) *Metrics {
 			Name:      "leader",
 			Help:      "Whether this node is the cluster leader (1=leader, 0=not leader)",
 		}, []string{"node"}),
-		ClusterGossipMessages: promauto.NewCounterVec(prometheus.CounterOpts{
-			Namespace: namespace,
-			Subsystem: "cluster",
-			Name:      "gossip_messages_total",
-			Help:      "Total number of gossip messages sent/received",
-		}, []string{"type", "direction"}),
-
-		// Recipient cache metrics
-		RecipientCacheHits: promauto.NewCounterVec(prometheus.CounterOpts{
-			Namespace: namespace,
-			Subsystem: "recipient_cache",
-			Name:      "hits_total",
-			Help:      "Total number of recipient cache hits",
-		}, []string{"type"}),
-		RecipientCacheMisses: promauto.NewCounter(prometheus.CounterOpts{
-			Namespace: namespace,
-			Subsystem: "recipient_cache",
-			Name:      "misses_total",
-			Help:      "Total number of recipient cache misses",
-		}),
-		RecipientCacheSize: promauto.NewGaugeVec(prometheus.GaugeOpts{
-			Namespace: namespace,
-			Subsystem: "recipient_cache",
-			Name:      "size",
-			Help:      "Current size of recipient cache",
-		}, []string{"type"}),
 
 		// Auth rate limiter metrics
 		AuthRateLimitIPBlocks: promauto.NewCounterVec(prometheus.CounterOpts{
@@ -403,18 +290,5 @@ func New(namespace string) *Metrics {
 			Name:      "size",
 			Help:      "Current size of DNS cache by record type",
 		}, []string{"record_type"}),
-		DNSQueryDuration: promauto.NewHistogramVec(prometheus.HistogramOpts{
-			Namespace: namespace,
-			Subsystem: "dns",
-			Name:      "query_duration_seconds",
-			Help:      "DNS query duration in seconds",
-			Buckets:   prometheus.DefBuckets,
-		}, []string{"record_type"}),
-		DNSResolverErrors: promauto.NewCounterVec(prometheus.CounterOpts{
-			Namespace: namespace,
-			Subsystem: "dns",
-			Name:      "resolver_errors_total",
-			Help:      "Total number of DNS resolver errors",
-		}, []string{"resolver", "error_type"}),
 	}
 }

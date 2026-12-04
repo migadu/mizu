@@ -138,7 +138,6 @@
 //
 //	mizu_cluster_members_total: Current number of cluster members
 //	mizu_cluster_leader{node}: Whether this node is the leader (0 or 1)
-//	mizu_cluster_gossip_messages_total{type,direction}: Gossip message counts
 //
 // # Example Usage
 //
