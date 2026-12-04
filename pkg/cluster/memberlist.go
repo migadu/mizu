@@ -54,6 +54,7 @@ type Cluster struct {
 	ml                     *memberlist.Memberlist
 	broadcasts             *memberlist.TransmitLimitedQueue
 	logger                 *slog.Logger
+	handlersMu             sync.RWMutex
 	connectionStateHandler func(data []byte)
 	rateLimitHandler       func(data []byte)
 	authRateLimitHandler   func(data []byte)
@@ -77,6 +78,7 @@ type Cluster struct {
 
 	// Lifecycle
 	done         chan struct{} // Closed on Shutdown to stop background goroutines
+	startOnce    sync.Once     // Runs the initial join and starts background work once
 	shutdownOnce sync.Once     // Ensures Shutdown runs exactly once
 }
 
@@ -91,6 +93,9 @@ type Config struct {
 	StateDelegate StateDelegate
 	EventDelegate EventDelegate
 
+	// DeferStart lets callers register their handlers before Start joins peers.
+	DeferStart bool
+
 	// LeaderGracePeriod is how long a node that has peers configured but has not
 	// reached any of them waits before it may act as leader (default 1 minute).
 	LeaderGracePeriod time.Duration
@@ -104,7 +109,7 @@ const (
 	defaultRejoinInterval    = 15 * time.Second
 )
 
-// NewCluster creates a new cluster instance with memberlist
+// NewCluster creates a memberlist instance and starts it unless DeferStart is set.
 func NewCluster(cfg Config) (*Cluster, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -116,7 +121,6 @@ func NewCluster(cfg Config) (*Cluster, error) {
 		eventDelegate:     cfg.EventDelegate,
 		done:              make(chan struct{}),
 		peers:             cfg.Peers,
-		startedAt:         time.Now(),
 		leaderGracePeriod: cfg.LeaderGracePeriod,
 		rejoinInterval:    cfg.RejoinInterval,
 	}
@@ -212,71 +216,87 @@ func NewCluster(cfg Config) (*Cluster, error) {
 			"nodes", size, "peers_entries", len(cfg.Peers))
 	}
 
-	// Join peers if provided
-	if len(cluster.peers) > 0 {
-		_, err := ml.Join(cluster.peers)
-		if err != nil {
-			cfg.Logger.Warn("Failed to join some peers", "error", err)
-			// Don't fail completely - we might be the first node
-		}
-
-		// memberlist never retries a join. Without this, nodes restarted at the
-		// same moment can each miss the other's listener and stay one-member
-		// clusters - every one of them leader - until the next restart.
-		concurrency.SafeGo(cfg.Logger, "cluster-rejoin", cluster.rejoinLoop)
+	if !cfg.DeferStart {
+		cluster.Start()
 	}
-
-	// Initialize leader election
-	cluster.updateLeader()
-
-	// Start periodic leader check to handle failures (every second)
-	concurrency.SafeGo(cfg.Logger, "cluster-leader-ticker", func() {
-		ticker := time.NewTicker(1 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-cluster.done:
-				return
-			case <-ticker.C:
-				cluster.updateLeader()
-			}
-		}
-	})
-
-	cfg.Logger.Info("Cluster started",
-		"node_name", ml.LocalNode().Name,
-		"bind_addr", mlConfig.BindAddr,
-		"bind_port", mlConfig.BindPort,
-		"members", ml.NumMembers(),
-		"leader", cluster.GetLeader(),
-		"is_leader", cluster.IsLeader())
-
 	return cluster, nil
+}
+
+// Start joins configured peers and begins periodic cluster work. It waits for
+// the initial state exchange so callers can finish it before serving traffic.
+func (c *Cluster) Start() {
+	c.startOnce.Do(func() {
+		c.leaderMtx.Lock()
+		c.startedAt = time.Now()
+		c.leaderMtx.Unlock()
+
+		if len(c.peers) > 0 {
+			if _, err := c.ml.Join(c.peers); err != nil {
+				c.logger.Warn("Failed to join some peers", "error", err)
+			}
+
+			// memberlist does not retry failed joins itself.
+			concurrency.SafeGo(c.logger, "cluster-rejoin", c.rejoinLoop)
+		}
+
+		c.updateLeader()
+		concurrency.SafeGo(c.logger, "cluster-leader-ticker", func() {
+			ticker := time.NewTicker(1 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-c.done:
+					return
+				case <-ticker.C:
+					c.updateLeader()
+				}
+			}
+		})
+
+		local := c.LocalNode()
+		c.logger.Info("Cluster started",
+			"node_name", local.Name,
+			"bind_addr", local.Addr.String(),
+			"bind_port", local.Port,
+			"members", c.NumMembers(),
+			"leader", c.GetLeader(),
+			"is_leader", c.IsLeader())
+	})
 }
 
 // SetStateDelegate sets the state delegate for the cluster
 func (c *Cluster) SetStateDelegate(delegate StateDelegate) {
+	c.handlersMu.Lock()
 	c.stateDelegate = delegate
+	c.handlersMu.Unlock()
 }
 
 // SetEventDelegate sets the event delegate for the cluster
 func (c *Cluster) SetEventDelegate(delegate EventDelegate) {
+	c.handlersMu.Lock()
 	c.eventDelegate = delegate
+	c.handlersMu.Unlock()
 }
 
 // RegisterConnectionStateHandler registers a handler for connection state gossip
 func (c *Cluster) RegisterConnectionStateHandler(handler func(data []byte)) {
+	c.handlersMu.Lock()
 	c.connectionStateHandler = handler
+	c.handlersMu.Unlock()
 }
 
 // RegisterRateLimitHandler registers a handler for rate limit gossip
 func (c *Cluster) RegisterRateLimitHandler(handler func(data []byte)) {
+	c.handlersMu.Lock()
 	c.rateLimitHandler = handler
+	c.handlersMu.Unlock()
 }
 
 // RegisterAuthRateLimitHandler registers a handler for auth rate limit gossip
 func (c *Cluster) RegisterAuthRateLimitHandler(handler func(data []byte)) {
+	c.handlersMu.Lock()
 	c.authRateLimitHandler = handler
+	c.handlersMu.Unlock()
 }
 
 // BroadcastConnectionState broadcasts connection state to the cluster
@@ -367,6 +387,9 @@ func (c *Cluster) LocalNodeName() string {
 func (c *Cluster) Shutdown() error {
 	var err error
 	c.shutdownOnce.Do(func() {
+		// Let any initial join finish, or prevent a later Start.
+		c.startOnce.Do(func() {})
+
 		// Stop background goroutines (leader ticker)
 		close(c.done)
 
@@ -409,7 +432,7 @@ func (c *Cluster) GetLeader() string {
 func (c *Cluster) updateLeader() {
 	c.leaderMtx.Lock()
 
-	if c.ml == nil {
+	if c.ml == nil || c.startedAt.IsZero() {
 		c.leaderMtx.Unlock()
 		return
 	}
@@ -658,21 +681,23 @@ func (c *Cluster) NotifyMsg(data []byte) {
 		return
 	}
 
+	c.handlersMu.RLock()
+	var handler func([]byte)
 	switch msg.Type {
 	case MessageTypeConnectionState:
-		if c.connectionStateHandler != nil {
-			c.connectionStateHandler(msg.Payload)
-		}
+		handler = c.connectionStateHandler
 	case MessageTypeRateLimit:
-		if c.rateLimitHandler != nil {
-			c.rateLimitHandler(msg.Payload)
-		}
+		handler = c.rateLimitHandler
 	case MessageTypeAuthRateLimit:
-		if c.authRateLimitHandler != nil {
-			c.authRateLimitHandler(msg.Payload)
-		}
+		handler = c.authRateLimitHandler
 	default:
+		c.handlersMu.RUnlock()
 		c.logger.Warn("Unknown gossip message type", "type", uint8(msg.Type))
+		return
+	}
+	c.handlersMu.RUnlock()
+	if handler != nil {
+		handler(msg.Payload)
 	}
 }
 
@@ -681,18 +706,24 @@ func (c *Cluster) GetBroadcasts(overhead, limit int) [][]byte {
 	return c.broadcasts.GetBroadcasts(overhead, limit)
 }
 
-// LocalState is used for state synchronization on node join
+// LocalState is used for state synchronization on node join.
 func (c *Cluster) LocalState(join bool) []byte {
-	if c.stateDelegate != nil {
-		return c.stateDelegate.GetState()
+	c.handlersMu.RLock()
+	delegate := c.stateDelegate
+	c.handlersMu.RUnlock()
+	if delegate != nil {
+		return delegate.GetState()
 	}
-	return []byte{}
+	return nil
 }
 
-// MergeRemoteState is called to merge state from a remote node
+// MergeRemoteState is called to merge state from a remote node.
 func (c *Cluster) MergeRemoteState(buf []byte, join bool) {
-	if c.stateDelegate != nil {
-		c.stateDelegate.MergeState(buf)
+	c.handlersMu.RLock()
+	delegate := c.stateDelegate
+	c.handlersMu.RUnlock()
+	if delegate != nil && len(buf) > 0 {
+		delegate.MergeState(buf)
 	}
 }
 
@@ -708,8 +739,8 @@ func (c *Cluster) NotifyJoin(node *memberlist.Node) {
 	// (memberlist holds a read lock when calling this)
 	concurrency.SafeGo(c.logger, "cluster-update-leader-join", c.updateLeader)
 
-	if c.eventDelegate != nil {
-		c.eventDelegate.NotifyJoin(node)
+	if delegate := c.getEventDelegate(); delegate != nil {
+		delegate.NotifyJoin(node)
 	}
 }
 
@@ -723,8 +754,8 @@ func (c *Cluster) NotifyLeave(node *memberlist.Node) {
 	// (memberlist holds a read lock when calling this)
 	concurrency.SafeGo(c.logger, "cluster-update-leader-leave", c.updateLeader)
 
-	if c.eventDelegate != nil {
-		c.eventDelegate.NotifyLeave(node)
+	if delegate := c.getEventDelegate(); delegate != nil {
+		delegate.NotifyLeave(node)
 	}
 }
 
@@ -734,9 +765,15 @@ func (c *Cluster) NotifyUpdate(node *memberlist.Node) {
 		"node", node.Name,
 		"addr", node.Address())
 
-	if c.eventDelegate != nil {
-		c.eventDelegate.NotifyUpdate(node)
+	if delegate := c.getEventDelegate(); delegate != nil {
+		delegate.NotifyUpdate(node)
 	}
+}
+
+func (c *Cluster) getEventDelegate() EventDelegate {
+	c.handlersMu.RLock()
+	defer c.handlersMu.RUnlock()
+	return c.eventDelegate
 }
 
 // --- Helper Types ---

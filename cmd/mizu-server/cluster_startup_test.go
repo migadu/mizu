@@ -3,6 +3,7 @@ package main
 import (
 	"log/slog"
 	"net"
+	"strings"
 	"testing"
 
 	"migadu/mizu/pkg/cluster"
@@ -31,21 +32,31 @@ func TestClusterStartupImportsPeerConnectionState(t *testing.T) {
 		})
 		return backend
 	}
-	freePort := func() int {
+	newNode := func(create func(port int) (*cluster.Cluster, error)) *cluster.Cluster {
 		t.Helper()
-		listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP("127.0.0.1")})
-		if err != nil {
-			t.Fatal(err)
+		for attempt := 0; attempt < 10; attempt++ {
+			listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP("127.0.0.1")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			port := listener.Addr().(*net.TCPAddr).Port
+			listener.Close()
+			node, err := create(port)
+			if err == nil {
+				t.Cleanup(func() { _ = node.Shutdown() })
+				return node
+			}
+			if !strings.Contains(err.Error(), "address already in use") {
+				t.Fatal(err)
+			}
 		}
-		defer listener.Close()
-		return listener.Addr().(*net.TCPAddr).Port
+		t.Fatal("could not bind a cluster port")
+		return nil
 	}
 
-	peer, err := cluster.NewCluster(cluster.Config{NodeName: "existing", BindAddr: "127.0.0.1", BindPort: freePort()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = peer.Shutdown() })
+	peer := newNode(func(port int) (*cluster.Cluster, error) {
+		return cluster.NewCluster(cluster.Config{NodeName: "existing", BindAddr: "127.0.0.1", BindPort: port})
+	})
 	existing := newBackend("existing", peer)
 
 	const clientIP = "192.0.2.1"
@@ -53,18 +64,14 @@ func TestClusterStartupImportsPeerConnectionState(t *testing.T) {
 		t.Fatalf("record existing connection: %v", err)
 	}
 
-	joining, err := initCluster(&config.Config{Cluster: config.ClusterConfig{
-		Enabled: true, NodeName: "joining", Addr: "127.0.0.1", Port: freePort(),
-		Peers: []string{peer.LocalNode().Address()},
-	}}, logger)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = joining.Shutdown() })
+	joining := newNode(func(port int) (*cluster.Cluster, error) {
+		return initCluster(&config.Config{Cluster: config.ClusterConfig{
+			Enabled: true, NodeName: "joining", Addr: "127.0.0.1", Port: port,
+			Peers: []string{peer.LocalNode().Address()},
+		}}, logger)
+	})
 	backend := newBackend("joining", joining)
-	if starter, ok := any(joining).(interface{ Start() }); ok {
-		starter.Start()
-	}
+	joining.Start()
 
 	local, total, _, byIP := backend.DistTracker.GetGlobalStats()
 	if local != 0 || total != 1 || byIP[clientIP] != 1 {

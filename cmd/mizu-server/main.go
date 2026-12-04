@@ -106,7 +106,7 @@ func main() {
 		cancel()
 	})
 
-	// Initialize memberlist cluster first (required for TLS leader election)
+	// Initialize memberlist for TLS leader gating. Join after installing the SMTP delegates.
 	var clusterMgr *cluster.Cluster
 	if cfg.Cluster.Enabled {
 		clusterMgr, err = initCluster(cfg, logger)
@@ -274,6 +274,7 @@ func main() {
 	// Track all server instances for coordinated shutdown
 	var serverWg sync.WaitGroup
 	type serverInstance struct {
+		ctx          context.Context
 		backend      *smtp.Backend
 		cancelFunc   context.CancelFunc
 		shutdownChan chan struct{}
@@ -281,7 +282,7 @@ func main() {
 	servers := make([]serverInstance, 0)
 	var successfullyStarted atomic.Int32
 
-	// Start each configured SMTP server instance
+	// Initialize each configured SMTP server and register its cluster handlers.
 	for i := range cfg.Servers {
 		serverCfg := &cfg.Servers[i]
 
@@ -353,20 +354,23 @@ func main() {
 
 		// Store for shutdown coordination
 		servers = append(servers, serverInstance{
+			ctx:          serverCtx,
 			backend:      backend,
 			cancelFunc:   serverCancel,
 			shutdownChan: backend.ShutdownChan,
 		})
+	}
 
-		// Start server in background with panic recovery
+	// The first join exchanges peer state synchronously. Finish it before
+	// listeners admit connections using the distributed limits.
+	if clusterMgr != nil {
+		clusterMgr.Start()
+	}
+	for _, srv := range servers {
+		serverCfg := srv.backend.ServerConfig
 		serverWg.Add(1)
-		// Capture variables for closure
-		srvCfg := serverCfg
-		srvCtx := serverCtx
-		be := backend
-		started := &successfullyStarted
-		concurrency.SafeGoWithWg(logger, fmt.Sprintf("smtp-server-%s", srvCfg.Name), &serverWg, func() {
-			runSMTPServerInstance(srvCtx, srvCfg, be, tlsConfig, logger, started)
+		concurrency.SafeGoWithWg(logger, fmt.Sprintf("smtp-server-%s", serverCfg.Name), &serverWg, func() {
+			runSMTPServerInstance(srv.ctx, serverCfg, srv.backend, tlsConfig, logger, &successfullyStarted)
 		})
 	}
 
@@ -712,12 +716,13 @@ func initCluster(cfg *config.Config, logger *slog.Logger) (*cluster.Cluster, err
 	}
 
 	clusterCfg := cluster.Config{
-		NodeName:  nodeName,
-		BindAddr:  cfg.Cluster.GetBindAddr(),
-		BindPort:  cfg.Cluster.GetBindPort(),
-		Peers:     cfg.Cluster.Peers,
-		SecretKey: secretKey,
-		Logger:    logger,
+		NodeName:   nodeName,
+		BindAddr:   cfg.Cluster.GetBindAddr(),
+		BindPort:   cfg.Cluster.GetBindPort(),
+		Peers:      cfg.Cluster.Peers,
+		SecretKey:  secretKey,
+		Logger:     logger,
+		DeferStart: true,
 	}
 
 	logger.Info("Initializing memberlist cluster",
