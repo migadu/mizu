@@ -13,8 +13,8 @@ import (
 )
 
 // SMTPUTF8 is not offered, but go-smtp's parser accepts raw UTF-8 in an
-// envelope address with or without the parameter, so the session has to
-// refuse it itself: 553 5.6.7 (RFC 6531 §3.7.1) at MAIL FROM and RCPT TO.
+// envelope address with or without the parameter, so the session refuses it
+// with 550 5.6.7 at MAIL FROM or 553 5.6.7 at RCPT TO (RFC 6531 §3.5).
 
 func nonASCIISession() *Session {
 	return &Session{
@@ -28,14 +28,14 @@ func nonASCIISession() *Session {
 	}
 }
 
-func assertNonASCIIRefused(t *testing.T, err error) {
+func assertNonASCIIRefused(t *testing.T, err error, code int) {
 	t.Helper()
 	var smtpErr *smtp.SMTPError
 	if !errors.As(err, &smtpErr) {
 		t.Fatalf("want *smtp.SMTPError, got %T: %v", err, err)
 	}
-	if smtpErr.Code != 553 || smtpErr.EnhancedCode != (smtp.EnhancedCode{5, 6, 7}) {
-		t.Fatalf("want 553 5.6.7, got %d %v %q", smtpErr.Code, smtpErr.EnhancedCode, smtpErr.Message)
+	if smtpErr.Code != code || smtpErr.EnhancedCode != (smtp.EnhancedCode{5, 6, 7}) {
+		t.Fatalf("want %d 5.6.7, got %d %v %q", code, smtpErr.Code, smtpErr.EnhancedCode, smtpErr.Message)
 	}
 }
 
@@ -44,7 +44,7 @@ func TestMail_NonASCIIAddressRefused(t *testing.T) {
 		t.Run(from, func(t *testing.T) {
 			s := nonASCIISession()
 			err := s.Mail(context.Background(), from, &smtp.MailOptions{})
-			assertNonASCIIRefused(t, err)
+			assertNonASCIIRefused(t, err, 550)
 			if s.commandState != stateHelo {
 				t.Fatalf("refused MAIL FROM must not advance the session, state %v", s.commandState)
 			}
@@ -59,7 +59,7 @@ func TestRcpt_NonASCIIAddressRefused(t *testing.T) {
 			s.commandState = stateMail
 			s.from = "sender@example.com"
 			err := s.Rcpt(context.Background(), to, nil)
-			assertNonASCIIRefused(t, err)
+			assertNonASCIIRefused(t, err, 553)
 			if len(s.to) != 0 {
 				t.Fatalf("refused recipient must not be recorded, got %v", s.to)
 			}

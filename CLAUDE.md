@@ -406,9 +406,9 @@ Key packages:
 - **Not advertising is only half of it.** The go-smtp address parser copies
   raw bytes, so a UTF-8 address sent *without* the parameter still reaches
   the session. `Session.Mail` and `Session.Rcpt` refuse any non-ASCII
-  envelope address with `553 5.6.7` (`ErrNonASCIIAddress`,
-  [pkg/smtp/errors.go](pkg/smtp/errors.go)), the reply RFC 6531 §3.7.1
-  prescribes. The former `smtputf8 = true` knob was dropped rather than kept:
+  envelope address with `550 5.6.7` at MAIL FROM and `553 5.6.7` at RCPT TO
+  ([pkg/smtp/errors.go](pkg/smtp/errors.go)), per RFC 6531 §3.5.
+  The former `smtputf8 = true` knob was dropped rather than kept:
   it accepted the parameter and discarded it, so an operator could enable
   "support" and get nothing. Offering the extension needs, together: the
   `Received` protocol token `UTF8SMTP[S][A]` (RFC 6531 §4.3), a marker in the
