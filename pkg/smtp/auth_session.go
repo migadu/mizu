@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/emersion/go-sasl"
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // AuthMechanisms returns the list of supported SMTP AUTH mechanisms

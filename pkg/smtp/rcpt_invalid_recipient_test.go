@@ -10,7 +10,7 @@ import (
 
 	"migadu/mizu/pkg/config"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // A recipient mailqueuer's ingest would refuse is refused at RCPT TO with

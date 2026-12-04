@@ -40,7 +40,7 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	gosmtp "github.com/emersion/go-smtp"
+	gosmtp "github.com/migadu/go-smtp"
 	proxyproto "github.com/pires/go-proxyproto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
@@ -1542,10 +1542,11 @@ func runSMTPServerInstance(ctx context.Context, serverCfg *config.ServerConfig, 
 	case <-ctx.Done():
 		logger.Info("Shutting down server", "server", serverCfg.Name)
 
-		// Graceful shutdown - ShutdownChan is closed by main shutdown coordinator
-		listener.Close()
+		// Wake idle command reads after closing the listener. Use the session
+		// drain below so go-smtp leaves in-flight DATA and BDAT contexts alive.
+		_ = listener.Close()
+		server.CloseIdle()
 
-		// Wait for active sessions
 		waitDone := make(chan struct{})
 		concurrency.SafeGo(logger, "shutdown-wait", func() {
 			be.ActiveSessionsWg.Wait()

@@ -8,7 +8,7 @@ import (
 
 	"migadu/mizu/pkg/config"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // mockRecipientValidator implements RecipientValidator for testing

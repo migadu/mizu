@@ -16,7 +16,7 @@ import (
 	"migadu/mizu/pkg/poster"
 	"migadu/mizu/pkg/stats"
 
-	gosmtp "github.com/emersion/go-smtp"
+	gosmtp "github.com/migadu/go-smtp"
 )
 
 // createTestBackend creates a minimal Backend for testing

@@ -7,7 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // TestHTTP413PayloadTooLarge tests that HTTP 413 errors are properly converted to SMTP 552 errors

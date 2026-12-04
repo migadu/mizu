@@ -30,8 +30,8 @@ import (
 	"migadu/mizu/pkg/validation"
 
 	"github.com/emersion/go-msgauth/authres"
-	"github.com/emersion/go-smtp"
 	"github.com/migadu/emailutil"
+	"github.com/migadu/go-smtp"
 )
 
 // Session timeouts, in the order they bind.
@@ -252,23 +252,10 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 		// Continue with session creation
 	}
 
-	// If the client sends EHLO/HELO multiple times on the same connection (e.g. after
-	// STARTTLS fails or due to a misbehaving client), the go-smtp library calls NewSession
-	// again without calling Logout on the previous session first. Release the old session's
-	// connection slot now to prevent the counter from leaking.
-	if prev := c.Session(); prev != nil {
-		// We must cast to *Session to access our custom Logout method if needed,
-		// but since Session interface has Logout, we can just call it.
-		// However, we need to be careful about what Logout does.
-		// Our Logout releases the connection slot.
-		if err := prev.Logout(); err != nil {
-			be.Logger.Error("Failed to logout previous session", "error", err)
-		}
-		// Explicitly set the session to nil on the connection to prevent double-logout
-		// or other issues if go-smtp tries to use it later (though it shouldn't).
-		// Note: go-smtp doesn't expose a SetSession method on Conn interface,
-		// but we are in NewSession which is called by go-smtp, and it will overwrite
-		// the session on the connection after this function returns successfully.
+	// go-smtp resets a reused session after a successful repeated greeting.
+	// Keep its connection slot and lifetime budget across that reset.
+	if session, ok := c.Session().(*Session); ok && session.conn == c {
+		return session, nil
 	}
 
 	// Extract IP without port for all subsequent operations
@@ -1112,7 +1099,7 @@ func (s *Session) Mail(ctx context.Context, from string, opts *smtp.MailOptions)
 	// Handle case where go-smtp library processed EHLO internally
 	if s.conn != nil {
 		heloHostname := s.conn.Hostname()
-		if heloHostname != "" && s.helo == "" {
+		if heloHostname != "" && heloHostname != s.helo {
 			// EHLO was handled by go-smtp internally — run the same
 			// validation that the explicit Helo() path uses.
 			if !s.globalConfig.Local && s.heloValidationEnabled() {
