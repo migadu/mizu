@@ -2,8 +2,11 @@ package smtp
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -13,6 +16,52 @@ import (
 
 	"github.com/emersion/go-smtp"
 )
+
+func TestMail_NullSenderPolicyFromConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy string
+		reject bool
+	}{
+		{name: "omitted"},
+		{name: "explicitly allowed", policy: "[server.validation]\nallow_null_sender = true\n"},
+		{name: "explicitly refused", policy: "[server.validation]\nallow_null_sender = false\n", reject: true},
+		{name: "legacy refusal", policy: "[server.junk]\nreject_null_sender = true\n", reject: true},
+		{name: "legacy refusal with explicit allow", policy: "[server.validation]\nallow_null_sender = true\n[server.junk]\nreject_null_sender = true\n", reject: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "mizu.toml")
+			if err := os.WriteFile(path, []byte("[[server]]\nname = 'test'\ntype = 'relay'\n"+tc.policy), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.LoadFromFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Local = true
+			s := &Session{
+				helo:         "client.example",
+				serverConfig: &cfg.Servers[0],
+				globalConfig: cfg,
+				Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+			}
+			err = s.Mail(context.Background(), "", &smtp.MailOptions{})
+			if !tc.reject {
+				if err != nil {
+					t.Fatalf("null sender was refused: %v", err)
+				}
+				return
+			}
+			var smtpErr *smtp.SMTPError
+			if !errors.As(err, &smtpErr) || smtpErr.Code != 550 || smtpErr.EnhancedCode != (smtp.EnhancedCode{5, 7, 1}) {
+				t.Fatalf("want 550 5.7.1 for null sender, got %v", err)
+			}
+			if err := s.Mail(context.Background(), "sender@example.com", &smtp.MailOptions{}); err != nil {
+				t.Fatalf("ordinary sender was refused: %v", err)
+			}
+		})
+	}
+}
 
 func TestMail_NullSenderRejection(t *testing.T) {
 	tests := []struct {

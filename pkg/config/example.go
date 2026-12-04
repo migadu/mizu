@@ -62,7 +62,7 @@ func exampleServer() ServerConfig {
 		DMARCQuarantineAction: "junk",
 
 		Validation: ServerValidationConfig{
-			AllowNullSender:      true,
+			AllowNullSender:      &t,
 			MissingHeadersAction: "fix", // submission default: "reject"
 			LoopDetection:        &t,
 			MaxHops:              30,

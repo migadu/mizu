@@ -1098,9 +1098,10 @@ func (s *Session) commandContext(ctx context.Context) (context.Context, context.
 // Mail is called for the MAIL FROM command.
 // This sets the envelope sender for the SMTP transaction.
 func (s *Session) Mail(ctx context.Context, from string, opts *smtp.MailOptions) error {
-	// Reject null sender <> (bounce messages) to prevent backscatter
-	// Check this FIRST before any other processing for security
-	if s.serverConfig.Junk.RejectNullSender && (from == "" || from == "<>") {
+	// Reject a null reverse-path when either the validation policy or the
+	// legacy junk setting requires it.
+	allowNullSender := s.serverConfig.Validation.AllowNullSender
+	if (from == "" || from == "<>") && (s.serverConfig.Junk.RejectNullSender || (allowNullSender != nil && !*allowNullSender)) {
 		s.Logger.Warn("Rejecting null sender")
 		return &smtp.SMTPError{
 			Code:         550,
