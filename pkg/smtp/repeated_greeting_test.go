@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"io"
 	"math/big"
 	"net"
@@ -94,6 +95,30 @@ func TestAudit_RepeatedGreetingRenamesTheSession(t *testing.T) {
 	c.expect("EHLO third.example.org", "250")
 	c.expect("MAIL FROM:<sender@example.org>", "250")
 	relay.expectSessions(t, "AAAA")
+}
+
+func TestAuthenticatedRepeatedGreetingUpdatesReceivedHostname(t *testing.T) {
+	const sender = "sender@example.org"
+	serverTLS, clientTLS := greetingTLS(t)
+	url, bodies := deliveredBodies(t)
+	be := greetingTestBackend(t, url)
+	be.ServerConfig.Auth.Required = true
+	be.Authenticator = &masterAuthenticator{login: sender, identity: sender, allowed: []string{sender}}
+	relay := serveGreetingRelay(t, be, serverTLS)
+
+	c := dialUnitTestClient(t, relay.addr)
+	c.expect("EHLO first.example.org", "250")
+	startTLS(c, clientTLS)
+	c.expect("EHLO first.example.org", "250")
+	credentials := base64.StdEncoding.EncodeToString([]byte("\x00" + sender + "\x00test-password"))
+	c.expect("AUTH PLAIN "+credentials, "235")
+	c.expect("MAIL FROM:<"+sender+">", "250")
+	c.expect("EHLO second.example.org", "250")
+	sendGreetingTestMessage(t, c)
+	relay.expectSessions(t, "AB")
+	if got := bodies(); len(got) != 1 || !strings.Contains(got[0], "Received: from second.example.org (127.0.0.1)") {
+		t.Errorf("delivered: %q, want one message received from second.example.org", got)
+	}
 }
 
 // A repeated greeting does not restart the connection's budgets: the session
