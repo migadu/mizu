@@ -217,9 +217,9 @@ Key packages:
      (`greetAgain`): no second lease, no rate-limit charge, no DNSBL / rDNS /
      reputation, and neither the lease's age (`max_connection_duration`) nor
      `sessionDeadline` restarts; only the shutdown check applies, and the new
-     name is checked at MAIL FROM like a first one (before AUTH: after AUTH
-     go-smtp keeps the session without calling `NewSession`, and a name an
-     earlier MAIL FROM recorded stays). **`NewSession` must never
+     name is checked at MAIL FROM like a first one. After AUTH, go-smtp
+     keeps the session without calling `NewSession`, and MAIL FROM checks
+     and records the name if it has changed. **`NewSession` must never
      log out `c.Session()`**: the old fork did that itself before calling
      `NewSession`, and the leftover eager logout made a refused greeting leave
      a logged-out session in place (lease, `ActiveSessionsWg` slot and active

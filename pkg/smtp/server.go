@@ -1238,15 +1238,12 @@ func (s *Session) Mail(ctx context.Context, from string, opts *smtp.MailOptions)
 		}
 	}
 
-	// go-smtp answers HELO/EHLO itself and never calls Session.Helo, so the
-	// greeting's name is checked and recorded here, at the first MAIL FROM
-	// after the greeting. greetAgain clears it when a repeated greeting keeps
-	// the session, so a new name is checked here too. After AUTH, go-smtp
-	// keeps the session across greetings without calling NewSession, so a
-	// name an earlier MAIL FROM recorded stays.
+	// go-smtp handles HELO/EHLO itself. Check and record the latest greeting
+	// at MAIL FROM, including after AUTH when go-smtp reuses the session
+	// without calling NewSession.
 	if s.conn != nil {
 		heloHostname := s.conn.Hostname()
-		if heloHostname != "" && s.helo == "" {
+		if heloHostname != "" && s.helo != heloHostname {
 			// The same validation as the explicit Helo() path.
 			if err := s.rejectHeloControlBytes(heloHostname); err != nil {
 				return err
