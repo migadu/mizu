@@ -33,9 +33,11 @@ type RateLimiterCluster interface {
 // far exceeds every configured dimension limit well below this ceiling.
 const maxGossipCount = 1_000_000
 
-// RateLimiter implements a multi-dimensional sliding window rate limiter with memberlist gossip sync.
+// RateLimiter implements a multi-dimensional fixed-window rate limiter with memberlist gossip sync.
 // It counts connections, messages or recipients (each dimension's unit) across multiple
-// configurable dimensions (e.g., IP, FROM, TO, combinations).
+// configurable dimensions (e.g., IP, FROM, TO, combinations). Each key's count starts
+// over once its window has run out, not gradually, so a burst straddling that reset can
+// pass up to twice the limit within one window's length.
 type RateLimiter struct {
 	mu             sync.RWMutex
 	enabled        bool
@@ -66,7 +68,8 @@ type dimensionTracker struct {
 }
 
 // connectionWindow counts the units charged to a single composite key (connections,
-// messages or recipients, per its dimension's unit) using a sliding window.
+// messages or recipients, per its dimension's unit) in a fixed window: CheckRateLimit
+// resets the counts once windowStart is more than the window's length ago.
 // Uses counter-based approach to avoid timestamp accumulation bugs from gossip
 type connectionWindow struct {
 	localCount  int                         // Units charged on this node
@@ -259,18 +262,21 @@ func (rl *RateLimiter) CheckRateLimit(sessionCtx SessionContext) error {
 		return nil // Rate limiting disabled
 	}
 
-	// Skip rate limiting entirely for whitelisted connections (by IP, or by
-	// sender email/domain). A match exempts all dimensions.
+	// A whitelisted IP skips rate limiting entirely: every dimension, at every
+	// stage.
 	snapshot := rl.whitelist.Load()
 	if snapshot.matchesIP(extractIP(sessionCtx.RemoteAddr)) {
 		return nil // Whitelisted IP
 	}
 	// A whitelisted sender is only as trustworthy as the MAIL FROM it was
 	// matched against. On an authenticated session that address has passed
-	// allowed_from, so the exemption covers every dimension. Unauthenticated,
-	// MAIL FROM is whatever the client typed: it lifts only the dimensions
-	// keyed on the sender (below), never IP or recipient limits - otherwise
-	// claiming a whitelisted address is a free pass through all rate limiting.
+	// allowed_from, so the exemption covers every dimension of this stage.
+	// Unauthenticated, MAIL FROM is whatever the client typed: it lifts only
+	// the dimensions with a FROM or FROM_DOMAIN key (below; composite ones
+	// such as IP+FROM too), never one whose keys are all IP, TO or TO_DOMAIN -
+	// otherwise claiming a whitelisted address is a free pass through all rate
+	// limiting. The connect stage has no MAIL FROM, so no sender match lifts
+	// a "connections" dimension.
 	senderWhitelisted := snapshot.matchesSender(sessionCtx.From)
 	if senderWhitelisted && sessionCtx.AuthenticatedUser != "" {
 		return nil // Whitelisted, verified sender

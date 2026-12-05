@@ -67,7 +67,7 @@ before its fix.
   FROM.** `pkg/smtp/rate_limiter.go:214` exempts every dimension, including
   IP, for a forged whitelisted sender on port 25. Applies only where
   `whitelisted_domains` / `whitelisted_senders` are set on a relay server.
-  → Fixed: an unauthenticated whitelisted sender lifts only FROM / FROM_DOMAIN dimensions; an authenticated one is still exempt from all. Test: `TestAudit_ForgedWhitelistedSenderDoesNotBypassIPLimit`. **Behaviour change** for relay servers: a whitelisted sender domain is now subject to IP and recipient limits; use `whitelisted_ips` for hosts that must bypass those. Two existing tests were adapted.
+  → Fixed: an unauthenticated whitelisted sender lifts only the dimensions with a FROM or FROM_DOMAIN key (composite ones such as IP+FROM included); an authenticated one is still exempt from all those checked at MAIL FROM and RCPT TO (a `connections` dimension, charged at the greeting before any MAIL FROM, is never lifted by a sender match). Test: `TestAudit_ForgedWhitelistedSenderDoesNotBypassIPLimit`. **Behaviour change** for relay servers: a whitelisted sender domain is now subject to IP and recipient limits; use `whitelisted_ips` for hosts that must bypass those. Two existing tests were adapted.
 - [ ] **A11 (low-medium) per-IP limits key IPv6 on the /128.**
   `connection_tracker.go:254`, `rate_limiter.go:292`, and reputation in
   `pkg/stats`. The auth tiers bucket by /64 (`bucketIP`); these do not.
@@ -120,11 +120,11 @@ before its fix.
   (`pkg/poster/circuit_breaker.go:127`), never releasing its slot.
   Reproduced.
   → Fixed: `releaseProbe`. Test: `TestAudit_HalfOpenProbeTimeoutDoesNotWedgeBreaker`.
-- [ ] **B7 (medium; circuit breaker) 4xx responses open the breaker.**
+- [x] **B7 (medium; circuit breaker) 4xx responses open the breaker.**
   `Call` records any error, including `HTTPStatusError` 403/404/413
   (`pkg/poster/poster.go:219`). Also `IsRetryableError` returns false for
   `http.Client` timeouts, contradicting its own comment (`poster.go:246`).
-  → Partly fixed: non-retryable 4xx count as "backend alive". Tests: `TestAudit_ClientErrorsDoNotOpenBreaker` and neighbours. **Still open:** the `IsRetryableError` timeout mismatch.
+  → Fixed: non-retryable 4xx count as "backend alive". Tests: `TestAudit_ClientErrorsDoNotOpenBreaker` and neighbours. The timeout mismatch is fixed too: a backend timeout is retried, see **B7** under "Follow-ups from the 2026-11-20 questions".
 - [x] **B8 (medium; `cluster_sync_enabled`) auth-limiter events never
   broadcast.** gob bytes wrapped as `json.RawMessage`
   (`pkg/cluster/memberlist.go:326`). Reproduced.
@@ -151,9 +151,10 @@ before its fix.
 - [x] **B13 (low; `junk.apply_action = "subject"`) `modifySubject` scans
   into the body.** `pkg/smtp/headers.go:409`. Reproduced.
   → Fixed. Tests: `pkg/smtp/headers_audit_test.go`.
-- [ ] **B14 (medium, suspected; `tls.provider = letsencrypt`) non-leaders
+- [x] **B14 (medium, suspected; `tls.provider = letsencrypt`) non-leaders
   can place ACME orders.** `pkg/tls/cluster_cache.go:60` blocks only `Put`,
   whose error autocert ignores. Not reproduced.
+  → Checked 2026-12-05 (PR #29 review): fixed on main by PR #22 (merged 2026-09-30). `cluster-rejoin` was branched from an older main (0fde654) and never changed `pkg/tls`, so this audit read the TLS code from before PR #22; the merge (0845774) brought PR #22 in. The suspicion was right: non-leaders ordering and retrying is what used up Let's Encrypt's duplicate-certificate limit and let every certificate expire on 2026-09-17. The leader gate is now the ACME HTTP transport (`acmeTransport`, `pkg/tls/acme_transport.go`): a non-leader gets `ErrNotLeader` before any request leaves the node, except that a node demoted while an order is in flight may still make ACME reads (POST-as-GET) for `acmeOrderGrace` (10 min). `ClusterAwareCache` stays as a backstop: a non-leader may store a certificate, never the ACME account key or a challenge response. Tests: `TestACMETransportRefusesNonLeader`, `TestNonLeaderNeverOrdersCertificates`, `TestMaintainCertificatesNonLeaderNeverContactsCA`, `TestACMETransportNonLeaderMayReadButNotWrite`.
 - [x] **B15 (medium if true) delivery 403 cached per recipient regardless
   of sender.** `pkg/smtp/server.go:2091`. Depends on whether mailqueuer's
   403 is sender-specific — check mailqueuer before changing.
@@ -199,10 +200,6 @@ Raised by the review and left for a decision:
 - **A13** remainder: username as a Prometheus label (cardinality).
 - **A14** `mizu-admin auth` secrets on the command line.
 - **A15** reputation sync object naming (functional, not security).
-- **B7** remainder: `IsRetryableError` treats an `http.Client` timeout as
-  non-retryable although its comment says timeouts retry. Changing it alters
-  how long a DATA command can take, so it needs a decision.
-- **B14** non-leader ACME orders: suspected only, not reproduced.
 
 ## Decisions (2026-11-20)
 
@@ -347,10 +344,11 @@ throwaway test; "trace" = reviewer's code trace only, not re-checked.
 - [ ] **D10** S3 connection snapshots not scoped per server; a snapshot of any
   age counts as fresh (ghost counts from dead nodes). `distributed.enabled`.
   (read / test)
-- [ ] **D11** Let's Encrypt cluster: non-leaders order and discard certs in a
+- [x] **D11** Let's Encrypt cluster: non-leaders order and discard certs in a
   retry loop (B14 mechanism); startup `SyncAllToS3` overwrites S3 with stale
   local copies and resurrects deleted certs; `renew-cert` deletes but does not
   renew; leader election has no quorum. (trace / test)
+  → Checked 2026-12-05 (PR #29 review): obsolete. It describes the TLS and leader-election code the branch had (ae73e57, from before PR #22); PR #22 had replaced all four on main (see B14), and the merge (0845774) kept main's. Ordering is gated at the ACME transport (B14). There is no startup sweep (`SyncAllToS3` is gone): `SyncPendingToS3` uploads only keys marked pending (markers under `<cache_dir>/.pending`), and never over a newer certificate in S3. A key is marked when this process stores it locally because S3 is unreachable, or when S3 answers that it has no such certificate and this node holds a valid copy: that one is put back on purpose (a lost entry would otherwise take restarted nodes down for the domain), an expired one is not. So deleting a valid certificate from the bucket does not get rid of it while any node still holds a copy; `renew-cert` replaces it. `renew-cert` orders first, through a throwaway autocert instance that cannot see the current certificate, and swaps after; a failed order leaves the domain as it was. A node that has seen a peer leads only while it sees a majority of the cluster its `peers` list describes (`canLead`, `quorum()`), and stands down below that. Tests: `TestFallbackCacheSyncLeavesUnrelatedLocalFilesAlone`, `TestFallbackCacheSyncNeverOverwritesNewerS3Certificate`, `TestFallbackCacheGetSeedsS3FromLocalCopy`, `TestFallbackCacheDoesNotReseedAnExpiredCertificate`, `TestRenewCertificateOrdersAndServesNewCertificate`, `TestRenewCertificateFailedOrderChangesNothing`, `TestLeaderElection_IsolatedNodeStandsDown`, `TestPeerListDuplicatesDoNotInflateQuorum`.
 - [ ] **D12** `mizu-admin tls clean` deletes every non-cert object under the
   prefix, which the role template shares with `[storage]` (stats files). (trace)
 - [ ] **D13** Stats merge trusts peer files: unblock is undone, a `null` entry

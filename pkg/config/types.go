@@ -553,15 +553,20 @@ type RateLimitConfig struct {
 	GossipEnabled         bool `toml:"gossip_enabled"`          // Share rate limit state across cluster via gossip (default: false)
 	GossipIntervalSeconds int  `toml:"gossip_interval_seconds"` // How often to gossip rate limit data in seconds (default: 5)
 	// Whitelisted IPs are exempt from ALL rate limit dimensions. Whitelisted
-	// sender domains/addresses are exempt from all dimensions on an
-	// authenticated session, and only from the FROM / FROM_DOMAIN dimensions
-	// otherwise (an unauthenticated MAIL FROM is unverified). Each
-	// kind accepts an inline array and/or an external file (one entry per line,
-	// blank lines and '#' comments ignored); the effective set is the union of
-	// both. Files are re-read automatically when they change on disk.
+	// sender domains/addresses are matched against MAIL FROM, so they never
+	// lift a "connections" dimension (charged at the greeting, before MAIL
+	// FROM). On an authenticated session, where MAIL FROM has passed
+	// allowed_from, a match lifts every other dimension. Unauthenticated, MAIL
+	// FROM is unverified: a match lifts only the dimensions with a FROM or
+	// FROM_DOMAIN key, composite ones included (keys = ["IP", "FROM"] too),
+	// and every dimension without one (IP, TO, TO_DOMAIN or a combination of
+	// them) still applies. Each kind accepts an inline array and/or an
+	// external file (one entry per line, blank lines and '#' comments
+	// ignored); the effective set is the union of both. Files are re-read
+	// automatically when they change on disk.
 	WhitelistedIPs                 []string             `toml:"whitelisted_ips"`                   // IPs/CIDRs exempt from all rate limits (e.g., ["1.2.3.4", "10.0.0.0/8"])
-	WhitelistedDomains             []string             `toml:"whitelisted_domains"`               // Sender domains exempt from all rate limits (e.g., ["example.com", "trusted.org"])
-	WhitelistedSenders             []string             `toml:"whitelisted_senders"`               // Sender addresses exempt from all rate limits (e.g., ["admin@example.com"])
+	WhitelistedDomains             []string             `toml:"whitelisted_domains"`               // Sender domains exempt from FROM / FROM_DOMAIN-keyed limits, and when authenticated from all but "connections" ones (e.g., ["example.com", "trusted.org"])
+	WhitelistedSenders             []string             `toml:"whitelisted_senders"`               // Sender addresses, exempt like whitelisted_domains (e.g., ["admin@example.com"])
 	WhitelistedIPsFile             string               `toml:"whitelisted_ips_file"`              // Optional file of IPs/CIDRs, merged with whitelisted_ips and hot-reloaded
 	WhitelistedDomainsFile         string               `toml:"whitelisted_domains_file"`          // Optional file of sender domains, merged with whitelisted_domains and hot-reloaded
 	WhitelistedSendersFile         string               `toml:"whitelisted_senders_file"`          // Optional file of sender addresses, merged with whitelisted_senders and hot-reloaded

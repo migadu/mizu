@@ -513,7 +513,8 @@ Key packages:
   accepted at SMTP time fails after the `250`. `applyEhloCompat`
   ([cmd/mizu-server/main.go](cmd/mizu-server/main.go)) therefore leaves the
   capability off: it is not advertised and `MAIL FROM:<...> SMTPUTF8` gets
-  `504 5.5.4` from go-smtp.
+  `555 5.5.4` from go-smtp (v1.0.3 answers a parameter of an extension it
+  does not offer with 555, RFC 5321 §4.1.1.11).
 - **Not advertising is only half of it.** The go-smtp address parser copies
   raw bytes, so a UTF-8 address sent *without* the parameter still reaches
   the session. `Session.Mail` and `Session.Rcpt` refuse any non-ASCII
@@ -869,16 +870,23 @@ telnet localhost 25
 ### Rate Limiting
 
 - Multi-dimensional: Can combine keys (IP, FROM, FROM_DOMAIN, TO, TO_DOMAIN, AUTHENTICATED_USER)
-- Sliding window algorithm
+- Fixed window per dimension and key, not a sliding one (`connectionWindow`):
+  the count starts over once `window_seconds` has passed since the window
+  opened, so a burst straddling the reset can pass up to twice the limit
+  within one window's length
 - Gossip-based cluster-wide enforcement (optional)
 - Whitelist support: IPs are exempted from ALL rate limit dimensions. Sender
-  domains/addresses are exempted from all dimensions only on an authenticated
-  session (MAIL FROM verified via `allowed_from`); unauthenticated, MAIL FROM is
-  whatever the client typed, so a match lifts only the FROM / FROM_DOMAIN
-  dimensions. To let a relay peer past IP limits, whitelist its IPs
+  domains/addresses are matched against MAIL FROM, so they never lift a
+  `connections` dimension (charged at the greeting, before MAIL FROM). On an
+  authenticated session (MAIL FROM verified via `allowed_from`) a match lifts
+  every other dimension; unauthenticated, MAIL FROM is whatever the client
+  typed, so a match lifts only the dimensions with a FROM or FROM_DOMAIN key,
+  composite ones included (`keys = ["IP", "FROM"]` too), and every dimension
+  without one (IP, TO, TO_DOMAIN or a combination of them) still applies
+  (`dimensionKeyedOnSender`). To let a relay peer past IP limits, whitelist its IPs
   - `whitelisted_ips`: IPs/CIDRs bypass rate limits (e.g., ["1.2.3.4", "10.0.0.0/8"])
-  - `whitelisted_domains`: Entire sender domains bypass rate limits (e.g., ["trusted.com"])
-  - `whitelisted_senders`: Specific sender addresses bypass rate limits (e.g., ["admin@example.com"])
+  - `whitelisted_domains`: Entire sender domains, exempt as above (e.g., ["trusted.com"])
+  - `whitelisted_senders`: Specific sender addresses, exempt as above (e.g., ["admin@example.com"])
   - Case-insensitive matching (domains/senders)
   - **External files + hot reload**: each kind also accepts a file path — `whitelisted_ips_file`,
     `whitelisted_domains_file`, `whitelisted_senders_file` (one entry per line; blank lines and

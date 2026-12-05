@@ -62,7 +62,7 @@
 // Multiple layers of protection against denial-of-service attacks:
 //
 //	Connection Limits: Global and per-IP concurrent connection limits
-//	Rate Limiting: Sliding window algorithm with multi-dimensional keys
+//	Rate Limiting: Fixed windows per multi-dimensional key
 //	Distributed Tracking: Cluster-wide limits via gossip protocol
 //	Circuit Breaker: Protects backend from being overwhelmed
 //

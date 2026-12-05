@@ -31,7 +31,7 @@ Mizu is a production-ready, high-performance SMTP relay server designed for reli
 ### 🛡️ DoS Protection & Rate Limiting
 
 - **Connection Limiting**: Global and per-IP concurrent connection limits.
-- **Rate Limiting**: Sliding-window limits per IP, sender, login or recipient (or a combination), each counting connections, messages or recipients (`unit`).
+- **Rate Limiting**: Fixed-window limits per IP, sender, login or recipient (or a combination), each counting connections, messages or recipients (`unit`). A key's count starts over when its window runs out, so a burst across that reset can pass up to twice the limit.
 - **Distributed State**: Rate limiting and connection tracking state is shared across the cluster using a P2P gossip protocol for cluster-wide enforcement.
 - **Circuit Breaker**: Protects your backend from being overwhelmed during failures while still allowing retries to continue.
 

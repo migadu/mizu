@@ -809,9 +809,11 @@ func startHealthServer(cfg *config.Config, logger *slog.Logger, statsManager *st
 		logger.Info("Health endpoint enabled", "listen_addr", cfg.Health.ListenAddr, "auth_enabled", cfg.Health.Username != "")
 		if cfg.Health.Username == "" {
 			// Deliberately not a startup failure. But this listener also serves
-			// the admin API (unblock-ip, renew-cert, stats), so say loudly that
-			// anyone who can reach it can use it.
-			logger.Warn("Health/admin API has NO authentication (health.username is empty) - anyone who can reach this address can unblock IPs, drop cached certificates and read stats; restrict it with a firewall or set health.username and health.password",
+			// the admin API (unblock-ip, flush-cache, renew-cert, stats), so say
+			// loudly what anyone who can reach it can do. renew-cert places real
+			// ACME orders on the leader (both key types unless one is named),
+			// and each order spends Let's Encrypt's duplicate-certificate limit.
+			logger.Warn("Health/admin API has NO authentication (health.username is empty) - anyone who can reach this address can lift IP and subnet blocks, flush the recipient cache, order new Let's Encrypt certificates (on the cluster leader, or on a node without a cluster; every order counts against the CA's weekly duplicate-certificate limit) and read health and stats; restrict it with a firewall or set health.username and health.password",
 				"listen_addr", cfg.Health.ListenAddr)
 		}
 	}
