@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/mail"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,8 +22,137 @@ import (
 // dmarcLookup is a function variable that can be replaced in tests for mocking.
 // The lookupTXT argument is used to perform the underlying DNS TXT query so the
 // caller's configured DNS resolver is honored.
-var dmarcLookup = func(domain string, lookupTXT func(string) ([]string, error)) (*dmarc.Record, error) {
-	return dmarc.LookupWithOptions(domain, &dmarc.LookupOptions{LookupTXT: lookupTXT})
+var dmarcLookup = lookupDMARCRecord
+
+// lookupDMARCRecord queries one domain's DMARC record through go-msgauth (RFC
+// 7489 section 6.6.3, steps 1 and 2), whose errors it passes on:
+// dmarc.ErrNoPolicy when the domain publishes no DMARC record, a temporary
+// failure (dmarc.IsTempFail), or another error when the lookup failed for good.
+//
+// go-msgauth also fails on a v=DMARC1 record it cannot parse, and that is not
+// "no record": the domain does publish one. Such a record is judged by
+// unusableDMARCRecord instead.
+func lookupDMARCRecord(domain string, lookupTXT func(string) ([]string, error)) (*dmarc.Record, error) {
+	var answer []string
+	answered := false
+	record, err := dmarc.LookupWithOptions(domain, &dmarc.LookupOptions{
+		LookupTXT: func(name string) ([]string, error) {
+			txts, err := lookupTXT(name)
+			answer, answered = txts, err == nil
+			return txts, err
+		},
+	})
+	if err == nil || !answered || errors.Is(err, dmarc.ErrNoPolicy) {
+		return record, err
+	}
+	// The name answered, so the error is go-msgauth refusing a record.
+	return unusableDMARCRecord(answer)
+}
+
+// unusableDMARCRecord applies RFC 7489 section 6.6.3 to a TXT answer that holds
+// a record go-msgauth refused to parse. The domain's record is the first one
+// that starts with "v=" and whose v tag is DMARC1, as go-msgauth takes the
+// first from an answer it can parse (step 5 would discard two; open):
+//
+//   - If go-msgauth can parse it, the record it refused was a malformed one of
+//     another kind ("v=spf1 a; mx") ahead of it in the answer, which step 2
+//     discards. The DMARC1 record applies, as it does in the other order.
+//   - Without a valid p tag, or with an invalid sp tag (step 6), it is read as
+//     v=DMARC1; p=none when its rua tag holds a syntactically valid URI, and
+//     asks for no DMARC processing otherwise: an error that is not
+//     dmarc.ErrNoPolicy, so the caller neither enforces a policy nor looks one
+//     up at the organizational domain.
+//   - With valid p and sp, go-msgauth refused the record for one of two
+//     reasons, and RFC 7489 would apply p either way. A tag go-msgauth
+//     refuses (ri=0, which RFC 7489's ABNF allows; pct=150, outside section
+//     6.3's 0-100; adkim=relaxed; a piece without "="). Or a policy written
+//     in upper case (p=Reject): that is a valid p as written, since section
+//     6.4's ABNF literals ignore case, and only go-msgauth's case-sensitive
+//     parse refuses it. go-msgauth's parser can do neither, so the record
+//     stays unusable, the same error as above, whatever its rua. Both are
+//     open: applying p would add rejections.
+//
+// An answer without such a record is dmarc.ErrNoPolicy (step 2 discards the
+// rest): go-msgauth errors on a malformed record that starts with "v=" before
+// it reads the version, even one that is not DMARC's.
+func unusableDMARCRecord(answer []string) (*dmarc.Record, error) {
+	for _, txt := range answer {
+		if !strings.HasPrefix(txt, "v=") {
+			continue
+		}
+		tags := dmarcTags(txt)
+		if tags["v"] != "DMARC1" {
+			continue
+		}
+		record, err := dmarc.Parse(txt)
+		if err == nil {
+			// A record go-msgauth never reached: the one it refused
+			// was not a DMARC record.
+			return record, nil
+		}
+		sp, hasSP := tags["sp"]
+		noValidPolicy := !isDMARCPolicy(tags["p"]) || hasSP && !isDMARCPolicy(sp)
+		if noValidPolicy && hasDMARCReportURI(tags["rua"]) {
+			return &dmarc.Record{
+				Policy:        dmarc.PolicyNone,
+				DKIMAlignment: dmarc.AlignmentRelaxed,
+				SPFAlignment:  dmarc.AlignmentRelaxed,
+			}, nil
+		}
+		return nil, fmt.Errorf("unusable DMARC record: %w", err)
+	}
+	return nil, dmarc.ErrNoPolicy
+}
+
+// dmarcTags splits a DMARC record into its tags as go-msgauth does (";"
+// between tags, "=" between name and value, spaces around both trimmed),
+// except that a piece without "=" is skipped rather than failing the whole
+// record. Names are case-sensitive, as in the DKIM tag-value syntax that RFC
+// 7489 section 6.3 uses (RFC 6376 section 3.2): "P=reject" is an unknown tag,
+// so such a record has no p.
+func dmarcTags(txt string) map[string]string {
+	tags := make(map[string]string)
+	for _, part := range strings.Split(txt, ";") {
+		if name, value, ok := strings.Cut(part, "="); ok {
+			tags[strings.TrimSpace(name)] = strings.TrimSpace(value)
+		}
+	}
+	return tags
+}
+
+// isDMARCPolicy reports whether s is a value the p and sp tags allow (RFC 7489
+// section 6.4, whose ABNF literals ignore case).
+func isDMARCPolicy(s string) bool {
+	return strings.EqualFold(s, "none") || strings.EqualFold(s, "quarantine") || strings.EqualFold(s, "reject")
+}
+
+// hasDMARCReportURI reports whether a rua tag's value, a comma-separated list,
+// holds at least one syntactically valid DMARC URI (RFC 7489 section 6.4): a
+// URI with a scheme, something after the scheme and no space, optionally
+// followed by "!" and a size limit (a decimal number and an optional k, m, g
+// or t, in either case). A "!" inside the URI itself must be percent-encoded,
+// so a "!" without a size limit after it makes the URI invalid. A bare scheme
+// ("mailto:") names no one to report to and counts as no URI, which is
+// stricter than RFC 3986's grammar.
+func hasDMARCReportURI(rua string) bool {
+	for _, uri := range strings.Split(rua, ",") {
+		uri = strings.TrimSpace(uri)
+		if base, limit, ok := strings.Cut(uri, "!"); ok {
+			digits := strings.TrimRight(limit, "kmgtKMGT")
+			if len(limit)-len(digits) > 1 {
+				continue
+			}
+			if _, err := strconv.ParseUint(digits, 10, 64); err != nil {
+				continue
+			}
+			uri = base
+		}
+		u, err := url.Parse(uri)
+		if err == nil && u.Scheme != "" && (u.Opaque != "" || u.Host != "" || u.Path != "") && !strings.ContainsRune(uri, ' ') {
+			return true
+		}
+	}
+	return false
 }
 
 // DMARCResult represents the result of DMARC validation
@@ -32,7 +163,7 @@ type DMARCResult struct {
 	SPFAligned     bool     // Whether SPF passed AND domain aligned with From header
 	DKIMAligned    bool     // Whether DKIM passed AND domain aligned with From header
 	FailureReasons []string // List of reasons why validation failed
-	NoDMARCRecord  bool     // Whether domain has no DMARC record
+	NoDMARCRecord  bool     // Whether no DMARC policy applies: none published, an unusable record, or a failed lookup
 	ShouldBeJunk   bool     // Whether message should be marked as junk (no DMARC + SPF/DKIM failure)
 }
 
@@ -128,8 +259,15 @@ func CheckDMARC(ctx context.Context, rawEmail string, spfResult *SPFResult, quar
 		return unparseableFromResult("multiple From headers"), nil
 	}
 
-	// Parse From address to get domain
-	fromAddrs, err := mail.ParseAddressList(fromHeader)
+	// Parse From address to get domain with the submission check's parser and
+	// a stricter rule for the name (parseFromForDMARC): a display name encoded
+	// in any charset, in front of an angle-addr, in a comment or as a group's
+	// name, still yields its address, and so does a name left unquoted with
+	// specials but no '@' or '>' in it. net/mail's default parser fails the
+	// address when the display name begins with an encoded word in a charset
+	// other than UTF-8, US-ASCII and ISO-8859-1, which junked such mail even
+	// when it was aligned, and let a spoof of a p=reject domain off with junk.
+	fromAddrs, err := parseFromForDMARC(fromHeader)
 	if err != nil || len(fromAddrs) == 0 {
 		return unparseableFromResult("invalid From header format"), nil
 	}
@@ -188,16 +326,18 @@ func CheckDMARC(ctx context.Context, rawEmail string, spfResult *SPFResult, quar
 	// Look up DMARC policy via DNS TXT record (_dmarc.domain.com)
 	record, err := dmarcLookup(fromDomain, lookupTXT)
 
-	// RFC 7489 §6.6.3: with no record at the From domain itself, the policy of
-	// its organizational domain applies - and for a subdomain that is the sp=
-	// tag when present, p= otherwise. Without this fallback any made-up
+	// RFC 7489 §6.6.3 step 3: with no record at the From domain itself, the
+	// policy of its organizational domain applies - and for a subdomain that is
+	// the sp= tag when present, p= otherwise. Without this fallback any made-up
 	// subdomain of a p=reject domain counted as "no DMARC record".
 	//
-	// A temporary DNS failure is not "no record": the From domain may publish
-	// its own (possibly more lenient) policy, so the organizational domain's
-	// must not be applied in its place.
+	// Only then. A record the From domain does publish is its policy even when
+	// it cannot be used (step 6, unusableDMARCRecord): falling back applied the
+	// parent's p=reject to a misspelt p= of the subdomain's own. And a failed
+	// lookup, temporary or not, does not say the From domain has no record: it
+	// may publish its own, more lenient policy.
 	fromOrgRecord := false
-	if err != nil && !dmarc.IsTempFail(err) {
+	if errors.Is(err, dmarc.ErrNoPolicy) {
 		if orgDomain := getOrganizationalDomain(fromDomain); orgDomain != "" && orgDomain != normalizeDomain(fromDomain) {
 			if orgRecord, orgErr := dmarcLookup(orgDomain, lookupTXT); orgErr == nil {
 				logger.Debug("Using organizational domain DMARC record", "domain", fromDomain, "org_domain", orgDomain)

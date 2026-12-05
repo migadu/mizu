@@ -613,6 +613,62 @@ Key packages:
    - SPF validation (checks sender IP authorization)
    - DKIM validation (verifies email signature)
    - DMARC validation (checks alignment + policy enforcement)
+     - **From is read with the submission check's parser** (`parseFromForDMARC`,
+       [pkg/validation/address.go](pkg/validation/address.go)): an RFC 2047
+       display name in any charset passes through undecoded, and an unquoted
+       one with specials such as `,` or `[` is dropped for its angle-addr (not
+       one holding an `@` or a `>`, below). net/mail's default parser fails the
+       address when the display name begins with an encoded word in a charset
+       other than UTF-8, US-ASCII and ISO-8859-1 (windows-1252, iso-8859-2,
+       koi8-r, ISO-2022-JP, Shift_JIS, Big5, GB2312, ...), as mail clients
+       write one, which junked aligned mail and let a spoof of a `p=reject`
+       domain off with junk; the domain's policy now applies. Dropping the name
+       covers only a name in front of `<`; the pass-through decoder is what
+       reads one in a comment after an addr-spec
+       (`francois@example.org (=?windows-1252?Q?Fran=E7ois?=)`), a group's
+       name, or a name with a quoted `@`, which the DMARC parse never drops.
+     - **An unquoted name holding an `@` is never dropped**, stricter than the
+       submission check (which refuses only a token with text on both sides
+       of an `@`). RFC 5322 allows white space around an addr-spec's `@`, so
+       `ceo @ victim.example <x@attacker.example>` is ceo@victim.example to a
+       reader that follows the grammar (Python's legacy parser; net/mail for
+       `ceo@ victim.example`), and evaluating the angle-addr passed it on the
+       attacker's domain. Which words a reader joins around the `@` cannot be
+       told, so `Jane @ Example Corp <jane@example.org>` is refused too. Junk
+       without a lookup (`unparseableFromResult`) is the verdict for such a
+       From, for one that does not parse even with the name dropped (text
+       after the angle-addr, an empty group) or has a `>` in front of its `<`
+       (the end of an address missing its `<`, which a lenient reader takes),
+       for two `From` headers and for two addresses (RFC 7489 §6.6.1).
+     - **The organizational domain's record applies only when the From domain
+       has none** (RFC 7489 §6.6.3 step 3, `dmarc.ErrNoPolicy`). A record the
+       From domain publishes stays its policy when go-msgauth cannot parse it
+       (`unusableDMARCRecord`, step 6): without a valid `p`, or with an invalid
+       `sp`, it reads as `p=none` when `rua` holds a syntactically valid URI,
+       and as no DMARC processing otherwise, which is the no-record rule (junk
+       unless SPF or DKIM aligns). A valid URI has a scheme, something after
+       it and no space, and an optional `!` size limit (digits and an
+       optional k, m, g or t, in either case). Tag names are case-sensitive
+       (RFC 6376 §3.2, whose tag-value syntax §6.3 uses), so `P=reject` is no
+       `p`. go-msgauth also refuses a record whose `p` and `sp` are valid in
+       two cases where RFC 7489 would apply its `p`: a tag go-msgauth refuses
+       (`ri=0`, which RFC 7489's ABNF allows; `pct=150`, outside §6.3's
+       0-100; `adkim=relaxed`; a piece without `=`), and an upper-case policy
+       (`p=Reject`), a valid `p` as written (§6.4's ABNF literals ignore case)
+       that only go-msgauth's case-sensitive parse refuses. Such a record is
+       no DMARC processing whatever its `rua`, as on main; both cases are open
+       (applying `p` adds 550s). A failed lookup, temporary or not, does not
+       fall back either. Falling back on any error put a parent's `p=reject`
+       on a subdomain's misspelt `p`: a 550 the subdomain never asked for. An
+       answer with no DMARC1 record among its `v=` records is no record; a
+       record is DMARC's only when it starts with `v=` and its version is
+       exactly `DMARC1` (§6.3; `v=dmarc1` is not). A DMARC1 record next to a
+       malformed `v=` record of another kind is the domain's record, and its
+       policy applies, whatever the order of the answer (step 2 discards the
+       other; go-msgauth stopped at the malformed one when it came first, so
+       the order decided whether the domain's own policy applied); of two
+       DMARC1 records the first applies, as go-msgauth takes it (step 5 would
+       discard both; open).
    - ARC validation and signing (Authenticated Received Chain - preserves authentication through forwarding)
    - MX record validation for sender domains:
      - Checks if sender domain can receive mail (MX records, or A/AAAA fallback per RFC 5321)
@@ -816,7 +872,9 @@ Key packages:
   be equal (VERP, aliases); each must be authorized. An unparseable header or a
   second `From` is rejected for authenticated sessions. Before this the header was
   unchecked, so a mailbox could present as any other and get it DKIM-signed.
-  - **An unquoted display name is not malformed** (`parseHeaderAddresses`).
+  - **An unquoted display name is not malformed**
+    (`validation.ParseHeaderAddresses`; DMARC reads From the same way but never
+    drops a name holding an `@`, see Email Validation).
     `Alfred @ Wear Zoor <a@b>` and `Zoor, Alfred <a@b>` are invalid RFC 5322,
     but clients that build the header by hand send them, receivers take the
     angle-addr, and nothing refused them before the header check existed — it

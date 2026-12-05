@@ -105,6 +105,7 @@ before its fix.
   Reproduced. Fix: treat an unparseable From as a DMARC failure that is
   rejected (or at least junked) instead of passed through.
   → Fixed as **junk**, not reject (`unparseableFromResult`). Test: `TestAudit_DMARCUnparseableFromIsJunk`. Say if you want reject instead.
+  → PR #29 review (2026-12-05): "unparseable" meant unparseable to net/mail's default parser, which fails the address when its display name begins with an RFC 2047 encoded word in a charset other than UTF-8, US-ASCII and ISO-8859-1 (windows-1252, iso-8859-2/15, windows-1250/1251, koi8-r, ISO-2022-JP, Shift_JIS, EUC-KR / ks_c_5601-1987, Big5, GB2312), as mail clients write one, or has more words after one, and on an unquoted name with specials (`Doe, Jane <a@b>`). Such mail was junk with SPF passing and aligned (main left it unmarked: policy `none`, no junk), and a spoof of a `p=reject` domain was only junk. From is now read by `parseFromForDMARC`: the submission header check's parser (`validation.ParseHeaderAddresses`, moved from `pkg/smtp` with its behaviour unchanged) with a stricter rule for the name. Encoded words pass through undecoded wherever they stand: dropping the name reaches only a name in front of `<`, and the decoder alone reads one in a comment after an addr-spec, a group's name, or a name with a quoted `@`, which `parseFromForDMARC` never drops. An unquoted name is dropped for its angle-addr only when it holds no `@`: RFC 5322 allows white space around an addr-spec's `@`, so `ceo @ victim.example <x@attacker.example>` is ceo@victim.example to a reader that follows the grammar (Python's legacy parser; net/mail for `ceo@ victim.example`), and dropping the name passed such a spoof on the attacker's domain. The extracted domain's policy applies; junk without a lookup is left for a From with no single domain (unparseable even with the name dropped, an unquoted name holding an `@` or a `>`, two `From` headers or two addresses as in D2). Tests: `TestAudit_DMARCFromWithAnyDisplayNameIsEvaluated`, `TestAudit_DMARCSpoofWithAnyDisplayNameGetsTheDomainsPolicy` (their comment, group and quoted-`@` forms also fail with net/mail's default decoder, which pins the decoder; the comment case of `TestValidateHeaders_AuthenticatedFromAuthorization` pins it for the submission check); `TestAudit_DMARCFromWithoutOneAgreedAddressIsStillJunk` is a guard (passes before and after). `TestAudit_DMARCUnparseableFromIsJunk` no longer lists `CEO [x] <ceo@dmarc.io>`, which is now read (the evaluated tests have it), and requires the unparseable verdict for the rest rather than junk or reject. The submission check keeps its narrower rule; see Still open.
 - [x] **B3 (medium-high; `dmarc_check`) relaxed alignment matches `"" == ""`.**
   `getOrganizationalDomain` returns `""` on error (`dmarc.go:401`) for
   public-suffix and trailing-dot names. Reproduced.
@@ -113,6 +114,7 @@ before its fix.
   never consulted.** `dmarc.go:174`; go-msgauth queries only the exact
   From domain. Reproduced.
   → Fixed: lookup falls back to the organizational domain and applies `sp=` when present. Tests: `TestAudit_DMARCFallsBackToOrganizationalDomain`, `...ExactDomainRecordWins...`. `TestCheckDMARC_NoDMARCRecord` now uses a `.invalid` domain: its old `*.example.com` name inherits example.com's real `p=reject`.
+  → PR #29 review (2026-12-05): the fallback ran on every lookup error but a temporary one, and go-msgauth also errors on a `v=DMARC1` record it cannot parse (`p=quarantaine`, no `p`, an invalid `sp`, or a tag it refuses, such as `ri=0` or `pct=150`) and on a lookup that failed for good. Main read those as no record (junk when unaligned); the fallback applied the parent's policy instead, so a typo under a `p=reject` parent was `550 5.7.1`. It now runs only on `dmarc.ErrNoPolicy`, as RFC 7489 §6.6.3 step 3 says. A record the From domain publishes is judged by step 6 (`unusableDMARCRecord`, which judges an organizational domain's record the same way): without a valid `p`, or with an invalid `sp`, it is `p=none` when `rua` holds a syntactically valid URI and no DMARC processing (the no-record rule) otherwise. Tag names are case-sensitive (RFC 6376 §3.2, whose tag-value syntax §6.3 uses), so `P=reject` is no `p`. A TXT answer without a DMARC1 record is still no record, also where go-msgauth errors on a malformed `v=` record of another kind, and a record is DMARC's only when it starts with `v=` and its version is exactly `DMARC1` (§6.3; `v=dmarc1` is not). A DMARC1 record next to such a malformed record is the domain's record whatever the order of the answer (step 2 discards the other): go-msgauth stopped at the malformed record when it came first, so the domain read as having none. Its policy now applies in either order, `p=reject` included: a 550 that used to depend on the order of the answer. Of two DMARC1 records the first applies, as go-msgauth takes it. Tests: `TestAudit_DMARCUnusableRecordIsNotReplacedByTheParents` (it also pins the `rua` URI rules, the case-sensitive tag names, and that a record with a valid `p` refused for something else stays unusable whatever its `rua`), `TestAudit_DMARCRecordWithoutValidPolicyButWithReportURIIsPolicyNone`, `TestAudit_DMARCRecordReadAsPolicyNoneAlignsRelaxed`, the `permanent failure`, `DMARC1 record after a malformed one` and `two DMARC1 records after a malformed one` cases of `TestAudit_DMARCOnlyAMissingRecordFallsBackToTheOrganizationalDomain` (their record's `p=quarantine` is neither the parent's `reject` nor the `p=none` of step 6; its other cases are guards, a lower-case `v=dmarc1` among them), and `TestAudit_DMARCRecordNextToAMalformedOneAppliesInEitherOrder` (at a domain with no parent record: its `p=reject`, and for a subdomain without a record its `sp=quarantine`, and an `aspf=s` and an `adkim=s` that keep the domain's own SPF pass and DKIM signature from aligning; each read as no record when the malformed record came first). **Still open:** go-msgauth refuses some records whose `p` and `sp` are valid, and those are no DMARC processing, as on main, where RFC 7489 applies `p`. One kind has a tag go-msgauth refuses (`ri=0`, which RFC 7489's ABNF allows; `pct=150`, outside §6.3's 0-100; `adkim=relaxed`; a piece without `=`). The other has an upper-case policy (`p=Reject`), which is a valid `p` as written (§6.4's ABNF literals ignore case) and is refused only by go-msgauth's case-sensitive parse. Applying `p` adds 550s, so both need a decision. Two DMARC1 records at one name are not discarded either (step 5): the first applies.
 - [x] **B5 (medium-high, DoS; `dmarc_check`) unbounded DKIM signatures and
   unbounded DNS cache.** `dmarc.go:189` leaves `MaxVerifications` unset;
   `pkg/dns/resolver.go:169` has no size cap. Reproduced (5000 signatures →
@@ -169,7 +171,9 @@ A code review of the fixes above found and fixed:
 - **B11** state and event delegates were still one slot per process; now
   per scope (changes the join-time push/pull state format).
 - **B4** the organizational-domain fallback ran on temporary DNS failures;
-  now only when the From domain really has no record.
+  now only when the From domain really has no record. (Not yet: it still
+  ran on a record go-msgauth cannot parse and on a permanent lookup failure
+  until the PR #29 review, 2026-12-05; see B4.)
 - **A12** the forward-confirmation lookup now goes through the DNS cache.
 - **B7** only 400, 403, 404, 413 and 422 count as "backend alive"; a 401
   or a redirect is a failure again
@@ -210,6 +214,22 @@ Raised by the review and left for a decision:
 - **A13** remainder: username as a Prometheus label (cardinality).
 - **A14** `mizu-admin auth` secrets on the command line.
 - **A15** reputation sync object naming (functional, not security).
+- **B4** remainder (RFC 7489 record handling go-msgauth does not do): a
+  record whose `p` is valid but which go-msgauth refuses is no DMARC
+  processing, where RFC 7489 applies `p`. That is a record with a tag
+  go-msgauth refuses (`ri=0`, which RFC 7489's ABNF allows; `pct=150`,
+  outside §6.3's 0-100; `adkim=relaxed`; a piece without `=`), or with an
+  upper-case policy (`p=Reject`), valid as written under §6.4 (its ABNF
+  literals ignore case) and refused only by go-msgauth's case-sensitive
+  parse. More 550s either way, so a decision. Two DMARC1 records at one
+  name should mean none (§6.6.3 step 5).
+- **Header From (submission)**, raised by the PR #29 review of B2:
+  `validation.ParseHeaderAddresses` drops an unquoted name for its
+  angle-addr unless a token has text on both sides of an `@`, so
+  `ceo@ big.example <me@mine.example>` is authorized as me@mine.example
+  although net/mail itself reads the name as ceo@big.example. DMARC already
+  refuses any `@` in such a name. Refusing it in the submission check too
+  answers 5.6.0 where that check authorizes today, so it needs a decision.
 
 ## Decisions (2026-11-20)
 

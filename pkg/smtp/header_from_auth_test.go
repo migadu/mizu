@@ -41,6 +41,9 @@ func TestValidateHeaders_AuthenticatedFromAuthorization(t *testing.T) {
 		{"Sender allowed", []string{"From: " + login, "Sender: alias@example.com"}, false},
 		{"display name in windows-1252", []string{"From: =?windows-1252?Q?Jos=E9?= <" + login + ">"}, false},
 		{"display name in iso-8859-2", []string{"From: =?iso-8859-2?Q?Bo=BEo?= <" + login + ">"}, false},
+		// A name in a comment has no angle-addr to fall back to: only the
+		// pass-through decoder reads it.
+		{"comment name in windows-1252", []string{"From: " + login + " (=?windows-1252?Q?Jos=E9?=)"}, false},
 		{"unknown charset hiding other mailbox", []string{"From: =?koi8-r?B?8NLJ18XU?= <economato@example.com>"}, true},
 		{"folded From", []string{"From: Helios\r\n <" + login + ">"}, false},
 		{"empty group", []string{"From: undisclosed:;"}, true},
@@ -99,6 +102,11 @@ func TestValidateHeaders_AuthenticatedFromReplyCodes(t *testing.T) {
 		// Nothing to fall back to.
 		{"no angle-addr", []string{"From: helios"}, malformed},
 		{"two angle-addrs", []string{"From: Helios <boss> <" + login + ">"}, malformed},
+		// A '>' in front of the '<' ends an address whose '<' is missing.
+		{"'>' before the angle-addr", []string{"From: Jane> <" + login + ">"}, malformed},
+		// The name is dropped only up to the first '<', where a lenient
+		// receiver's address starts.
+		{"'<' in the name", []string{"From: Jane < Doe <" + login + ">"}, malformed},
 		{"text after angle-addr", []string{"From: Wearzoor, Helios <" + login + "> Ltd"}, malformed},
 		{"empty group", []string{"From: undisclosed:;"}, malformed},
 		{"two From headers", []string{"From: " + login, "From: alias@example.com"}, malformed},

@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"mime"
 	"net"
 	net_http "net/http"
 	"net/mail"
@@ -2710,48 +2709,6 @@ func (s *Session) validateHeaders(rawEmail string) error {
 	return nil
 }
 
-// headerAddressParser parses address headers for authorization only. The
-// display name is discarded, so encoded words in any charset are passed through
-// undecoded: net/mail's default decoder knows only UTF-8, US-ASCII and
-// ISO-8859-1 and fails the whole header on anything else, which would reject
-// ordinary mail from clients that encode names in windows-1252 or iso-8859-2.
-var headerAddressParser = mail.AddressParser{WordDecoder: &mime.WordDecoder{
-	CharsetReader: func(_ string, input io.Reader) (io.Reader, error) { return input, nil },
-}}
-
-// parseHeaderAddresses returns the addresses of an address header, for
-// authorization. A header that is valid RFC 5322 is taken as is. One whose
-// display name holds specials left unquoted — "Alfred @ Wear Zoor <a@b>",
-// "Zoor, Alfred <a@b>" — is parsed again from its first '<' with the name
-// dropped: clients that build the header by hand send these, receivers take the
-// angle-addr, and nothing here refused them before the header check existed.
-// Only the address is authorized, so the name's syntax is not our concern.
-//
-// Except where the name could itself be read as an address. A lenient receiver
-// may take "ceo@big.example, Bob, Smith <bob@example.com>" as two senders, one
-// of them unauthorized — the strict path refuses that list, and the fallback
-// must not wave it through. A name holding a token with text on both sides of
-// an '@' therefore stays malformed, and the client has to quote it.
-func parseHeaderAddresses(value string) ([]*mail.Address, error) {
-	addrs, err := headerAddressParser.ParseList(value)
-	if err == nil {
-		return addrs, nil
-	}
-	open := strings.IndexByte(value, '<')
-	if open <= 0 || strings.IndexByte(value[:open], '>') >= 0 {
-		return nil, err
-	}
-	for _, word := range strings.Fields(value[:open]) {
-		if at := strings.IndexByte(word, '@'); at > 0 && at < len(word)-1 {
-			return nil, err
-		}
-	}
-	if addrs, retryErr := headerAddressParser.ParseList(value[open:]); retryErr == nil {
-		return addrs, nil
-	}
-	return nil, err
-}
-
 // authorizeHeaderSenders enforces that every address in the From (and Sender)
 // header is one the authenticated user may send as. MAIL FROM is checked
 // against allowed_from at the MAIL command, but the header is what recipients
@@ -2765,9 +2722,11 @@ func parseHeaderAddresses(value string) ([]*mail.Address, error) {
 // recipient's client may display.
 //
 // The two kinds of refusal get different replies. An unauthorized address is
-// 5.7.1. A header that does not parse even leniently (parseHeaderAddresses) is
-// 5.6.0 with a message naming the header: it is a client bug, and "not allowed"
-// would send the user chasing a permission problem they do not have.
+// 5.7.1. A header that does not parse even leniently
+// (validation.ParseHeaderAddresses; DMARC uses the same parser with a stricter
+// name rule, parseFromForDMARC) is 5.6.0 with a message naming the header: it
+// is a client bug, and "not allowed" would send the user chasing a permission
+// problem they do not have.
 func (s *Session) authorizeHeaderSenders(headers mail.Header) error {
 	if !s.isAuthenticated || s.authenticator == nil {
 		return nil
@@ -2801,7 +2760,7 @@ func (s *Session) authorizeHeaderSenders(headers mail.Header) error {
 		if len(values) == 0 {
 			continue
 		}
-		addrs, err := parseHeaderAddresses(values[0])
+		addrs, err := validation.ParseHeaderAddresses(values[0])
 		if err != nil || len(addrs) == 0 {
 			return reject("unparseable "+name+" header", name, malformed("malformed "+name+
 				" header: not a valid address; a display name holding specials or an @ must be quoted"),
