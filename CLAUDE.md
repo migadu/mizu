@@ -155,7 +155,7 @@ Key packages:
      increasing); a receiver drops one not newer than the last it handled from
      that node, type and scope, so a small snapshot delayed on UDP cannot
      overwrite a newer large one sent over TCP. Events carry no `seq` and are
-     never dropped. A drop of an older snapshot is counted as reason `stale`;
+     not ordered. A drop of an older snapshot is counted as reason `stale`;
      a repeat of the last one (memberlist retransmits routinely) is not. The
      stream's lock is held while its handler runs, the map lock never is.
      Numbers keep rising across a restart unless, after a restart the peers'
@@ -168,6 +168,74 @@ Key packages:
      `TestAudit_SnapshotsAreOrderedAndEventsAreNot`,
      `TestAudit_NewerSnapshotWaitsWhileAnOlderOneIsHandled`,
      `TestAudit_StaleSnapshotsAreCounted`.
+   - **The gossip queue merges and is bounded** (`send`, `enqueue`,
+     `newBroadcast`). A message leaves memberlist's queue only after
+     `RetransmitMult` x ceil(log10(members+1)) sends (3 up to nine nodes): a
+     two-node cluster drains about 8 auth events a second. A node whose
+     peers stop answering goes on sending them queued messages, lost and
+     uncounted: memberlist gossips to members it holds alive or suspect, and
+     to dead ones for `GossipToTheDeadTime` (30 s) after declaring them
+     dead, and its pings to members it holds alive carry messages too. After
+     that the queue stops draining. Every queued message is a memberlist
+     `NamedBroadcast` - a snapshot named by type and scope, an event by type,
+     scope and the subject its sender gives (`BroadcastAuthRateLimit(subject,
+     prio, data)`; the auth limiter's are `eventSubject` and
+     `eventPriority`) - and a newer one replaces the queued one of its name
+     through memberlist's map. Plain broadcasts made every `QueueBroadcast`
+     walk the whole queue, under the mutex that gossip and every ping's
+     piggyback wait on. The queue is capped at `maxQueuedBroadcasts` (1024)
+     and **refuses lower priorities first**: a new event is refused once the
+     queue holds its `Priority`'s share - `PriorityLow` (username
+     statistics; also the zero value and any value this build does not know)
+     half, `PriorityNormal` (FAILURE_COUNT) three quarters, `PriorityHigh`
+     (blocks, unblocks) all of it. A replacement takes no room and is never
+     refused; what is queued stays until sent. **A snapshot is never
+     refused**: its name gives it one place per type and scope, so refusing
+     it bounds nothing and only keeps the node's connection counts and
+     rate-limit windows from its peers. It counts like any message, so the
+     queue holds at most 1024 messages and one per snapshot type and scope.
+     Blocks and unblocks stay under the cap: a client with many addresses
+     causes as many blocks, and `/api/unblock-ip` asks for no password unless
+     health credentials are set. Do not bound the queue with memberlist's
+     `Prune`: that sheds the most-sent and then the **shortest** messages,
+     so with nothing sent yet a flood of longer username events pushes a
+     new block or unblock out the moment it is queued. A refusal is counted
+     as `queue_full` under the message's type and warned about at most
+     every 10 min: `cluster gossip queue full - dropping messages`. Priority
+     does not change the send order (memberlist's: least sent, then longest).
+     A message too large for a packet goes to every member over TCP; for
+     events at most `maxReliableEventSends` (32) at a time, past that one is
+     dropped, counted as `send_busy`: `cluster gossip: too many large
+     messages being sent - dropping`. **queueMu is held around every call
+     into the queue** (`enqueue`, `GetBroadcasts`, the anchor in
+     `NewCluster`): `broadcast.Finished` keeps `c.queued`, the messages
+     `enqueue` counts, in step with memberlist's queue. **`EventDelegate`
+     methods run under memberlist's node lock held for writing**: they must
+     not read the member list or broadcast (`send` reads `LocalNode`).
+   - **memberlist's queue loses a message when it empties** (v0.5.3, the
+     same in v0.7.0): it numbers messages from 1 again, and a message that
+     then gets the transmit count, length and number of one still queued
+     overwrites it in its tree (its name still points at it). Replacing the
+     only queued message empties the queue for a moment, as does gossip
+     taking every message. `queueAnchor` - longer than any packet, so never
+     sent (`GetBroadcasts` offers less room), and not counted by `enqueue` -
+     keeps the queue from ever being empty. Keep it until memberlist keeps
+     numbering. **`NewCluster` queues it only after setting `ml`**:
+     memberlist answers pings from inside `Create`, each answer calls
+     `GetBroadcasts`, and memberlist calls `NumNodes` (which reads `ml`
+     unlocked) only while something is queued, so an anchor queued before
+     `Create` raced with that assignment.
+     Tests: `TestAudit_EventsAboutOneSubjectTakeOneQueueEntry`,
+     `TestAudit_QueuedEventsAreNotLostToReusedNumbers`,
+     `TestAudit_GossipQueueIsCappedAndRefusalsAreCounted`,
+     `TestAudit_GossipQueueRefusesLowerPrioritiesFirst`,
+     `TestAudit_UnsetOrUnknownPriorityIsLow`,
+     `TestAudit_SnapshotsAreQueuedWhenTheQueueIsFull`,
+     `TestAudit_QueuedMessagesAreNamed`, `TestAudit_LargeEventSendsAreBounded`,
+     `TestAudit_PingsWhileANodeStartsDoNotRace` (fails only under `-race`),
+     `TestAudit_GossipAndSendersTakeTurnsOnTheQueue` (meant for `-race`;
+     without it, it fails only by chance),
+     `TestAudit_SnapshotsOfDifferentScopesDoNotInvalidateEachOther`.
 
 3. **SMTP Authentication** ([pkg/smtp/auth.go](pkg/smtp/auth.go))
    - `HTTPAuthenticator`: HTTP-based authentication for submission servers (ports 587/465)
@@ -185,6 +253,33 @@ Key packages:
      - Every tier keys IPv6 by /64 (`bucketIP`), otherwise one allocation supplies 2^64 free identities
      - Refusals are 454 (temporary), an address that logged in successfully within `success_exempt_duration` (default 24h) bypasses subnet blocks, and private/loopback/`subnet_exempt` ranges are never blocked
      - Lift a subnet block with `./mizu-admin unblock-ip 203.0.113.0/24` (CIDR form); blocks and unblocks propagate over cluster gossip
+     - Cluster sync (`cluster_sync_enabled`) is **off unless set**: no
+       default is applied (the generated example sets it, the ansible
+       template defaults it to false), and it needs `cluster.enabled`. Each
+       failed AUTH gossips about two events (FAILURE_COUNT or BLOCK_IP, and
+       USERNAME_FAILURE), each successful one a USERNAME_SUCCESS. A queued
+       event is replaced only by a newer one with the same `eventSubject` -
+       its **type** and its IP, subnet or username: a FAILURE_COUNT carries
+       no block and a BLOCK_IP no delay, so one subject per address would
+       lose one or the other at the peers. A peer keeps the later of two
+       blocks and the higher of two counts (the `Apply*` methods), so the
+       newest event alone leaves it where both would, unless the sender's
+       count went down in between. A filling gossip queue refuses events by
+       `eventPriority`: USERNAME_* (statistics only at peers) at half,
+       FAILURE_COUNT (and a type it does not know) at three quarters,
+       blocks and unblocks only when it is full. An event about a username
+       longer than peers accept (`maxAuthGossipUsernameLen`, 320 bytes;
+       go-smtp takes about 1.5 KB in AUTH) is not sent, counted as
+       `username_too_long`. Peers ignore an event sent more than five
+       minutes ago. Tests:
+       `TestAudit_AuthEventSubjectIsItsTypeAndWhatItIsAbout`,
+       `TestAudit_PeerKeepsTheBlockWhenEventsAreMerged`,
+       `TestAudit_PeerKeepsTheLaterBlockAndTheHigherCount`,
+       `TestAudit_BlocksAndUnblocksGetThroughAFloodOfOtherEvents`,
+       `TestAudit_EventPriorityFollowsWhatPeersDoWithTheEvent`,
+       `TestAudit_UsernameLongerThanPeersAcceptIsNotGossiped`,
+       `TestAudit_PeersIgnoreAuthEventsOlderThanFiveMinutes`, and in
+       pkg/config `TestAudit_ClusterSyncIsOffUnlessSet`
 
 4. **Connection Tracking & DoS Protection** ([pkg/smtp/](pkg/smtp/))
    - `AcceptLimiter` ([pkg/smtp/accept_limiter.go](pkg/smtp/accept_limiter.go)):

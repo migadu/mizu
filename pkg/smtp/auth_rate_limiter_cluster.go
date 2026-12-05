@@ -3,6 +3,7 @@ package smtp
 import (
 	"encoding/json"
 	"log/slog"
+	"migadu/mizu/pkg/cluster"
 	"migadu/mizu/pkg/concurrency"
 	"net"
 	"net/netip"
@@ -55,9 +56,12 @@ type AuthRateLimitEvent struct {
 
 // AuthRateLimitCluster is what the auth rate limiter needs from the cluster.
 // Pass a per-server view (cluster.Cluster.Scoped) so that a node running
-// several submission servers keeps their blocks apart.
+// several submission servers keeps their blocks apart. subject is what the
+// event is about (eventSubject): a newer event with the same subject replaces
+// one still waiting to be gossiped. prio is how soon a filling gossip queue
+// refuses the event (eventPriority).
 type AuthRateLimitCluster interface {
-	BroadcastAuthRateLimit(data []byte) error
+	BroadcastAuthRateLimit(subject string, prio cluster.Priority, data []byte) error
 	RegisterAuthRateLimitHandler(handler func(data []byte))
 	LocalNodeName() string
 }
@@ -163,6 +167,9 @@ func (c *ClusterAuthRateLimiter) BroadcastUnblockSubnet(subnet string) {
 
 // BroadcastUsernameFailure broadcasts a username failure event
 func (c *ClusterAuthRateLimiter) BroadcastUsernameFailure(username string, failureCount int, firstFailure time.Time) {
+	if !c.peersTakeUsername(username) {
+		return
+	}
 	event := AuthRateLimitEvent{
 		Type:         AuthRateLimitEventUsernameFailure,
 		Username:     username,
@@ -177,6 +184,9 @@ func (c *ClusterAuthRateLimiter) BroadcastUsernameFailure(username string, failu
 
 // BroadcastUsernameSuccess broadcasts a username success event
 func (c *ClusterAuthRateLimiter) BroadcastUsernameSuccess(username string) {
+	if !c.peersTakeUsername(username) {
+		return
+	}
 	event := AuthRateLimitEvent{
 		Type:      AuthRateLimitEventUsernameSuccess,
 		Username:  username,
@@ -185,6 +195,29 @@ func (c *ClusterAuthRateLimiter) BroadcastUsernameSuccess(username string) {
 	}
 
 	c.queueEvent(event)
+}
+
+// peersTakeUsername reports whether peers apply an event about username:
+// sanitizeEvent drops one longer than maxAuthGossipUsernameLen. AUTH takes far
+// longer names (go-smtp reads command lines of up to 2000 bytes, so a SASL
+// username can be about 1.5 KB), and such an event was sent only for every
+// peer to drop it. Up to about 700 bytes of username it fits the cluster's
+// 1024-byte gossip message, so it was gossiped; longer, it went to every
+// member over TCP. (Measured for plain ASCII with the cluster's envelope: the
+// bound moves with the node and server names, between about 680 and 740 bytes
+// for node names of 6 to 28 characters.) Not sent now, and counted as dropped
+// (reason username_too_long).
+func (c *ClusterAuthRateLimiter) peersTakeUsername(username string) bool {
+	if len(username) <= maxAuthGossipUsernameLen {
+		return true
+	}
+	if c.limiter != nil && c.limiter.metrics != nil && c.limiter.metrics.ClusterGossipDropped != nil {
+		c.limiter.metrics.ClusterGossipDropped.WithLabelValues(
+			cluster.MessageTypeAuthRateLimit.String(), "username_too_long").Inc()
+	}
+	c.logger.Debug("auth rate limit event not gossiped: username longer than peers accept",
+		"bytes", len(username), "limit", maxAuthGossipUsernameLen)
+	return false
 }
 
 // queueEvent adds an event to the broadcast queue
@@ -341,20 +374,86 @@ func (c *ClusterAuthRateLimiter) broadcastRoutine() {
 		c.broadcastQueue = c.broadcastQueue[:0]
 		c.queueMu.Unlock()
 
-		// Broadcast each event
 		for _, event := range events {
-			data, err := encodeEvent(event)
-			if err != nil {
-				c.logger.Warn("failed to encode auth rate limit event", "error", err)
-				continue
-			}
-
-			// Use existing cluster broadcast mechanism
-			// We'll need to add a new message type to cluster package
-			if err := c.cluster.BroadcastAuthRateLimit(data); err != nil {
-				c.logger.Warn("failed to broadcast auth rate limit event", "error", err)
-			}
+			c.broadcast(event)
 		}
+	}
+}
+
+// broadcast hands one event to the cluster, under its subject and priority.
+func (c *ClusterAuthRateLimiter) broadcast(event AuthRateLimitEvent) {
+	data, err := encodeEvent(event)
+	if err != nil {
+		c.logger.Warn("failed to encode auth rate limit event", "error", err)
+		return
+	}
+	if err := c.cluster.BroadcastAuthRateLimit(eventSubject(event), eventPriority(event), data); err != nil {
+		c.logger.Warn("failed to broadcast auth rate limit event", "error", err)
+	}
+}
+
+// eventSubject is what an event is about, for the cluster's gossip queue: a
+// newer event with the same subject replaces one still waiting there, so a
+// burst about one address, subnet or account takes one place in the queue.
+//
+// The subject is the event's type and what it is about, so an event only ever
+// replaces one of its own type, and for each type the newer event leaves the
+// receiver where the sender is now:
+//
+//   - BLOCK_IP, BLOCK_SUBNET: the newer block ends no earlier, and the
+//     receiver keeps the later end (ApplyBlockIP, ApplyBlockSubnet), as it
+//     would with both.
+//   - FAILURE_COUNT, USERNAME_FAILURE: the newer carries the sender's count
+//     as it is now. Within one window that count only grows, and the
+//     receiver, which keeps the higher count, ends where both would have
+//     left it. After the sender forgave failures to a successful login or
+//     started a new window, the receiver holds the sender's current, lower
+//     count instead of the older, higher one it would have kept with both
+//     (ApplyFailureCount and ApplyUsernameFailure only ever raise a count).
+//   - UNBLOCK_IP, UNBLOCK_SUBNET, USERNAME_SUCCESS carry nothing but what
+//     they are about. Merged USERNAME_SUCCESS events reach the receiver
+//     once, so its success count for the user (which nothing reads) counts
+//     them once.
+//
+// Events of different types are never merged: a FAILURE_COUNT carries no
+// block, a BLOCK_IP no delay, and an UNBLOCK_IP lifts what a BLOCK_IP set.
+// With one subject per address, a FAILURE_COUNT queued after a BLOCK_IP
+// (a session that passed the check before the block, after a successful login
+// forgave some of the address's failures) would have replaced the block, and
+// peers would never have applied it. Across types the queue keeps no order:
+// memberlist sends the least-sent first, then the longest. A type this build
+// does not know has no subject and is never replaced.
+func eventSubject(e AuthRateLimitEvent) string {
+	switch e.Type {
+	case AuthRateLimitEventBlockIP, AuthRateLimitEventUnblockIP, AuthRateLimitEventFailureCount:
+		return string(e.Type) + " " + e.IP
+	case AuthRateLimitEventBlockSubnet, AuthRateLimitEventUnblockSubnet:
+		return string(e.Type) + " " + e.Subnet
+	case AuthRateLimitEventUsernameFailure, AuthRateLimitEventUsernameSuccess:
+		return string(e.Type) + " " + e.Username
+	default:
+		return ""
+	}
+}
+
+// eventPriority is how soon the cluster's gossip queue, as it fills, refuses
+// an event (cluster.Priority). Blocks and unblocks change what peers enforce
+// and come once per address or subnet blocked or lifted: refused only when
+// the queue is full. A FAILURE_COUNT sets an address's delay at peers and
+// comes with every failed AUTH that does not block: refused at three
+// quarters. USERNAME_FAILURE and USERNAME_SUCCESS only feed peers' statistics
+// (no peer enforces anything on a username's count) and come with every
+// AUTH, failed or successful: refused at half, so a flood of them leaves room
+// for everything else. A type this build does not know is normal.
+func eventPriority(e AuthRateLimitEvent) cluster.Priority {
+	switch e.Type {
+	case AuthRateLimitEventBlockIP, AuthRateLimitEventUnblockIP,
+		AuthRateLimitEventBlockSubnet, AuthRateLimitEventUnblockSubnet:
+		return cluster.PriorityHigh
+	case AuthRateLimitEventUsernameFailure, AuthRateLimitEventUsernameSuccess:
+		return cluster.PriorityLow
+	default:
+		return cluster.PriorityNormal
 	}
 }
 

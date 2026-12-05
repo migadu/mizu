@@ -73,8 +73,8 @@ func TestAudit_SnapshotsAreOrderedAndEventsAreNot(t *testing.T) {
 		t.Fatal(err)
 	}
 	newer := drain(t, a, 1)[0]
-	for _, e := range []string{`{"event":1}`, `{"event":2}`} {
-		if err := s.BroadcastAuthRateLimit([]byte(e)); err != nil {
+	for i, e := range []string{`{"event":1}`, `{"event":2}`} {
+		if err := s.BroadcastAuthRateLimit("BLOCK_IP 192.0.2."+itoa(i+1), PriorityHigh, []byte(e)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -354,11 +354,26 @@ func freePort(t *testing.T) int {
 func drain(t *testing.T, c *Cluster, want int) [][]byte {
 	t.Helper()
 	msgs := c.GetBroadcasts(0, 1<<20)
-	c.broadcasts.Reset()
+	resetQueue(c)
 	if len(msgs) != want {
 		t.Fatalf("%d messages queued, want %d", len(msgs), want)
 	}
 	return msgs
+}
+
+// resetQueue empties the node's gossip queue but for its anchor, as NewCluster
+// leaves it, holding queueMu as every call into the queue does (see enqueue).
+func resetQueue(c *Cluster) {
+	c.queueMu.Lock()
+	defer c.queueMu.Unlock()
+	c.broadcasts.Reset()
+	c.broadcasts.QueueBroadcast(queueAnchor{})
+}
+
+// queuedBroadcasts is the number of messages on the node's gossip queue as
+// memberlist counts them, the anchor not counted.
+func (c *Cluster) queuedBroadcasts() int {
+	return c.broadcasts.NumQueued() - 1
 }
 
 func decodeWire(t *testing.T, b []byte) wireMessage {

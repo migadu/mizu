@@ -321,7 +321,7 @@ func New(namespace string) *Metrics {
 			Namespace: namespace,
 			Subsystem: "cluster",
 			Name:      "gossip_dropped_total",
-			Help:      "Gossip messages and push/pull state entries from peers that were dropped, by message type (\"state\" for push/pull state) and reason (unknown_scope: no server on this node handles that [[server]] name; starting: dropped before this node's servers had registered, normal while it starts; stale: a snapshot older than one already handled from the same sender, type and scope, overtaken on the way or from a sender whose clock went back)",
+			Help:      "Gossip messages and push/pull state entries dropped, by message type (\"state\" for push/pull state) and reason. From peers: unknown_scope (no server on this node handles that [[server]] name), starting (dropped before this node's servers had registered, normal while it starts), stale (a snapshot older than one already handled from the same sender, type and scope, overtaken on the way or from a sender whose clock went back). On the way out: queue_full (refused by the gossip queue, which held as many messages as it takes of that priority: username statistics are refused first, blocks and unblocks last, snapshots never), send_busy (too large for a gossip packet, and too many such messages were being sent over TCP already), username_too_long (an auth event about a username longer than peers accept)",
 		}, []string{"type", "reason"}),
 
 		// Recipient cache metrics

@@ -301,10 +301,13 @@ type ServerAuthRateLimitConfig struct {
 	MaxSubnetEntries     int `toml:"max_subnet_entries"`      // Max subnet tracking entries (default: 10000, 0 = unlimited)
 
 	// CLUSTER SYNCHRONIZATION
-	// Syncs auth failures and blocks across cluster via gossip
-	ClusterSyncEnabled bool `toml:"cluster_sync_enabled"` // Enable cluster-wide sync (default: true when cluster enabled)
-	SyncBlocks         bool `toml:"sync_blocks"`          // Sync IP blocks across cluster (default: true)
-	SyncFailureCounts  bool `toml:"sync_failure_counts"`  // Sync progressive delay counts across cluster (default: true)
+	// Syncs auth failures and blocks across cluster via gossip. Off unless set
+	// (no default is applied), and only with cluster.enabled: each failed AUTH
+	// gossips about two events, so it stays opt-in. The generated example sets
+	// all three.
+	ClusterSyncEnabled bool `toml:"cluster_sync_enabled"` // Enable cluster-wide sync (default: false; needs cluster.enabled)
+	SyncBlocks         bool `toml:"sync_blocks"`          // Sync IP and subnet blocks across cluster (default: false; needs cluster_sync_enabled)
+	SyncFailureCounts  bool `toml:"sync_failure_counts"`  // Sync progressive delay counts across cluster (default: false; needs cluster_sync_enabled)
 }
 
 // ServerAuthCacheConfig holds authentication caching configuration

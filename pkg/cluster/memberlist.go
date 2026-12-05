@@ -56,8 +56,8 @@ type GossipMessage struct {
 	Node string `json:"node,omitempty"`
 	// Seq orders one sender's snapshots of one type and scope: a receiver
 	// drops a snapshot whose Seq is not above the last one it handled from
-	// that sender (see Cluster.deliver). Zero on events, which are never
-	// dropped. Node and Seq are empty from a build that predates them, and a
+	// that sender (see Cluster.deliver). Zero on events, which are not
+	// ordered. Node and Seq are empty from a build that predates them, and a
 	// build that predates them ignores them.
 	Seq     int64           `json:"seq,omitempty"`
 	Payload json.RawMessage `json:"payload"`
@@ -69,7 +69,9 @@ type StateDelegate interface {
 	MergeState(data []byte)
 }
 
-// EventDelegate defines the interface for cluster membership events
+// EventDelegate defines the interface for cluster membership events.
+// memberlist calls these with its node lock held for writing: an
+// implementation must not read the member list or broadcast (see NotifyJoin).
 type EventDelegate interface {
 	NotifyJoin(node *memberlist.Node)
 	NotifyLeave(node *memberlist.Node)
@@ -86,7 +88,21 @@ type Cluster struct {
 	handlers         map[handlerKey]func(data []byte) // per message type and server scope
 	stateDelegates   map[string]StateDelegate         // per server scope, guarded by handlersMu
 	eventDelegates   map[string]EventDelegate         // per server scope, guarded by handlersMu
-	dropWarnings     dropWarnings                     // rate-limits the warnings about unknown scopes
+	dropWarnings     dropWarnings                     // rate-limits the warnings about dropped messages
+
+	// The gossip queue (see send and enqueue). queueMu is held around every
+	// call into broadcasts, so queued, which Finished updates, is only ever
+	// touched under it.
+	queueMu        sync.Mutex
+	queued         map[string]*broadcast // our messages on the queue, by name
+	unnamed        atomic.Uint64         // numbers the names of events without a subject
+	reliableEvents atomic.Int32          // large events being sent, at most maxReliableEventSends
+	queueFullDrops atomic.Int64          // dropped since the last warning about them
+	sendBusyDrops  atomic.Int64          // dropped since the last warning about them
+	// sendReliable sends one large message to one member; nil is memberlist's
+	// SendReliable. Tests stand in a slow peer with it.
+	sendReliable func(node *memberlist.Node, msg []byte) error
+
 	// starting is true from NewCluster until ServersRegistered (at the latest
 	// until serversRegisteredDeadline, see stillStarting): a drop for a scope
 	// nothing here handles is expected then, not a mismatch.
@@ -151,6 +167,7 @@ func NewCluster(cfg Config) (*Cluster, error) {
 	cluster := &Cluster{
 		logger:            cfg.Logger,
 		done:              make(chan struct{}),
+		queued:            make(map[string]*broadcast),
 		peers:             cfg.Peers,
 		startedAt:         time.Now(),
 		leaderGracePeriod: cfg.LeaderGracePeriod,
@@ -212,6 +229,9 @@ func NewCluster(cfg Config) (*Cluster, error) {
 	// Create broadcast queue for efficient message distribution
 	// Initialize this BEFORE creating memberlist to avoid races
 	cluster.broadcasts = &memberlist.TransmitLimitedQueue{
+		// memberlist asks this, from its own goroutines, only while a message
+		// is queued; nothing is queued until ml is set (see the anchor below),
+		// so the read needs no lock.
 		NumNodes: func() int {
 			if cluster.ml == nil {
 				return 0
@@ -232,6 +252,16 @@ func NewCluster(cfg Config) (*Cluster, error) {
 	cluster.leaderMtx.Lock()
 	cluster.ml = ml
 	cluster.leaderMtx.Unlock()
+
+	// Only now the queue's anchor (see queueAnchor). memberlist answers pings
+	// from inside Create on, and each answer asks GetBroadcasts for gossip to
+	// piggyback; with the queue empty memberlist returns before it asks
+	// NumNodes, and every later call takes the queue's lock after this one.
+	// Queued before Create, the anchor made NumNodes read ml while NewCluster
+	// was setting it.
+	cluster.queueMu.Lock()
+	cluster.broadcasts.QueueBroadcast(queueAnchor{})
+	cluster.queueMu.Unlock()
 
 	// The majority a leader needs is counted from the peers list: one node per
 	// distinct entry, less entries that name this node (memberlist tolerates
@@ -392,17 +422,54 @@ func (c *Cluster) RegisterAuthRateLimitHandler(handler func(data []byte)) {
 
 // BroadcastConnectionState broadcasts a connection state snapshot to the cluster
 func (c *Cluster) BroadcastConnectionState(data []byte) error {
-	return c.send(MessageTypeConnectionState, "", data, true)
+	return c.send(MessageTypeConnectionState, "", data, asSnapshot)
 }
 
 // BroadcastRateLimit broadcasts a rate limit snapshot to the cluster
 func (c *Cluster) BroadcastRateLimit(data []byte) error {
-	return c.send(MessageTypeRateLimit, "", data, true)
+	return c.send(MessageTypeRateLimit, "", data, asSnapshot)
 }
 
-// BroadcastAuthRateLimit broadcasts one auth rate limit event to the cluster
-func (c *Cluster) BroadcastAuthRateLimit(data []byte) error {
-	return c.send(MessageTypeAuthRateLimit, "", data, false)
+// BroadcastAuthRateLimit broadcasts one auth rate limit event to the cluster.
+// subject names what the event is about - for the auth limiter, its type and
+// the address, subnet or account: a newer event with the same subject replaces
+// one still waiting on the gossip queue (see send). An event without a subject
+// is never replaced. prio decides how soon a filling queue refuses the event.
+func (c *Cluster) BroadcastAuthRateLimit(subject string, prio Priority, data []byte) error {
+	return c.send(MessageTypeAuthRateLimit, "", data, asEvent(subject, prio))
+}
+
+// Priority decides which events a filling gossip queue refuses first: a new
+// event is refused once the queue holds its priority's share of
+// maxQueuedBroadcasts, unless it replaces a queued event of its name (see
+// enqueue). It does not change the order in which queued messages are sent.
+// The zero value is PriorityLow, and a value this build does not know counts
+// as low too, so an event whose sender left it unset is refused first.
+type Priority int
+
+const (
+	// PriorityLow is refused once the queue is half full: events that only
+	// feed statistics at peers.
+	PriorityLow Priority = iota
+	// PriorityNormal is refused once the queue is three quarters full.
+	PriorityNormal
+	// PriorityHigh is refused only when the queue is full: events that change
+	// what peers enforce, such as blocks and unblocks.
+	PriorityHigh
+)
+
+// queueLimit is how many messages the gossip queue may already hold for a new
+// event of priority p to be queued. A priority this build does not know is
+// low.
+func (p Priority) queueLimit() int {
+	switch p {
+	case PriorityHigh:
+		return maxQueuedBroadcasts
+	case PriorityNormal:
+		return maxQueuedBroadcasts * 3 / 4
+	default:
+		return maxQueuedBroadcasts / 2
+	}
 }
 
 // Scoped returns a view of the cluster for one [[server]]. Messages broadcast
@@ -436,15 +503,17 @@ func (s *ScopedCluster) RegisterAuthRateLimitHandler(handler func(data []byte)) 
 }
 
 func (s *ScopedCluster) BroadcastConnectionState(data []byte) error {
-	return s.c.send(MessageTypeConnectionState, s.scope, data, true)
+	return s.c.send(MessageTypeConnectionState, s.scope, data, asSnapshot)
 }
 
 func (s *ScopedCluster) BroadcastRateLimit(data []byte) error {
-	return s.c.send(MessageTypeRateLimit, s.scope, data, true)
+	return s.c.send(MessageTypeRateLimit, s.scope, data, asSnapshot)
 }
 
-func (s *ScopedCluster) BroadcastAuthRateLimit(data []byte) error {
-	return s.c.send(MessageTypeAuthRateLimit, s.scope, data, false)
+// BroadcastAuthRateLimit broadcasts one auth rate limit event for this server;
+// see Cluster.BroadcastAuthRateLimit for subject and prio.
+func (s *ScopedCluster) BroadcastAuthRateLimit(subject string, prio Priority, data []byte) error {
+	return s.c.send(MessageTypeAuthRateLimit, s.scope, data, asEvent(subject, prio))
 }
 
 // SetStateDelegate registers this server's push/pull state delegate. State is
@@ -826,9 +895,14 @@ func (c *Cluster) NotifyMsg(data []byte) {
 	}
 }
 
-// GetBroadcasts is called when user data messages can be broadcast
+// GetBroadcasts is called when user data messages can be broadcast: by gossip,
+// and to piggyback on every ping and ack. It holds queueMu, as every use of the
+// queue does (see enqueue), and offers the queue less room than the anchor
+// takes, which memberlist never comes near (one UDP packet).
 func (c *Cluster) GetBroadcasts(overhead, limit int) [][]byte {
-	return c.broadcasts.GetBroadcasts(overhead, limit)
+	c.queueMu.Lock()
+	defer c.queueMu.Unlock()
+	return c.broadcasts.GetBroadcasts(overhead, min(limit, queueAnchorSize-1))
 }
 
 // LocalState is used for state synchronization on node join
@@ -883,8 +957,11 @@ func (c *Cluster) NotifyJoin(node *memberlist.Node) {
 		"node", node.Name,
 		"addr", node.Address())
 
-	// Re-evaluate leader asynchronously to avoid deadlock
-	// (memberlist holds a read lock when calling this)
+	// memberlist calls this with its node lock held for writing, and anything
+	// that reads the member list waits on that lock: Members and NumMembers
+	// (updateLeader), and LocalNode, from which send takes the sender's name. So
+	// the leader is re-evaluated on a goroutine of its own, and no delegate may
+	// broadcast from here.
 	concurrency.SafeGo(c.logger, "cluster-update-leader-join", c.updateLeader)
 
 	for _, d := range c.eventDelegatesSnapshot() {
@@ -898,8 +975,8 @@ func (c *Cluster) NotifyLeave(node *memberlist.Node) {
 		"node", node.Name,
 		"addr", node.Address())
 
-	// Re-evaluate leader asynchronously to avoid deadlock
-	// (memberlist holds a read lock when calling this)
+	// Under memberlist's node lock, held for writing, as NotifyJoin: nothing
+	// here may read the member list or broadcast.
 	concurrency.SafeGo(c.logger, "cluster-update-leader-leave", c.updateLeader)
 
 	// Takes only orderMu, which is never held while a handler runs, so this
@@ -934,7 +1011,7 @@ func (c *Cluster) NotifyUpdate(node *memberlist.Node) {
 // lock is held while the handler runs: memberlist calls NotifyMsg from its UDP
 // handler and from TCP connections concurrently, and two copies arriving at
 // once must not be applied out of order either. A message without a Seq or a
-// sender - an event, which is never dropped, or one from a peer on an older
+// sender - an event, which is not ordered, or one from a peer on an older
 // build - is delivered as it comes.
 func (c *Cluster) deliver(msg *GossipMessage, handler func(data []byte)) {
 	if msg.Seq <= 0 || msg.Node == "" {
@@ -1039,11 +1116,13 @@ func (s *seqSource) next(now int64) int64 {
 const serversRegisteredDeadline = 5 * time.Minute
 
 // dropWarnInterval is how often a node repeats the warning about the gossip or
-// state it drops for one message type and server scope.
+// state it drops for one message type and server scope, or about the messages
+// it drops on their way out for one reason.
 const dropWarnInterval = 10 * time.Minute
 
 // dropKey is what that warning is rate-limited by: the message type ("state"
-// for push/pull state) and the server scope.
+// for push/pull state) and the server scope, or for a drop on the way out the
+// reason (queue_full, send_busy) alone.
 type dropKey struct {
 	kind  string
 	scope string
@@ -1203,23 +1282,67 @@ func (c *Cluster) countDrop(kind, reason string) {
 // anything larger would sit in the queue forever. Kept comfortably below that.
 const maxGossipMessageSize = 1024
 
+// maxQueuedBroadcasts bounds the gossip queue (see enqueue), which refuses an
+// event of lower Priority sooner. memberlist packs a few queued messages
+// into each gossip packet, one packet to up to three peers every 200 ms, and a
+// message leaves the queue only after RetransmitMult x ceil(log10(members+1))
+// sends - three in a cluster of up to nine nodes. A two-node cluster drains
+// about eight auth events a second, and peers ignore an auth event sent more
+// than five minutes ago. A node whose peers stop answering goes on sending
+// them queued messages: memberlist gossips to the members it holds alive or
+// suspect, and to dead ones for GossipToTheDeadTime (30 s) after it declared
+// them dead, and its pings to members it holds alive carry queued messages
+// too. What it sends them is lost, and no drop is counted. Only after that
+// does the queue stop draining.
+const maxQueuedBroadcasts = 1024
+
+// maxReliableEventSends bounds the events too large for the gossip queue that
+// are being sent at once (see send). Each goes to every member over TCP, and
+// memberlist waits up to TCPTimeout (10 s) for a member that does not answer.
+const maxReliableEventSends = 32
+
+// sendMode is what send makes of a message: a snapshot, or an event with the
+// subject and priority its sender gives.
+type sendMode struct {
+	snapshot bool
+	subject  string   // an event's: what it is about (see newBroadcast)
+	prio     Priority // an event's: how soon a filling queue refuses it (see enqueue)
+}
+
+// asSnapshot is full state, where only the latest matters.
+var asSnapshot = sendMode{snapshot: true}
+
+// asEvent is one event about subject, of priority prio.
+func asEvent(subject string, prio Priority) sendMode {
+	return sendMode{subject: subject, prio: prio}
+}
+
 // send distributes one message to the cluster.
 //
-// Small messages ride on gossip. A snapshot (full state, where only the latest
-// matters) replaces an older queued snapshot of the same type instead of
-// queueing behind it; events do not invalidate one another.
+// Small messages ride on gossip: memberlist's queue, which sends each of them
+// several times (see maxQueuedBroadcasts). Every message waits there under a
+// name, and a newer message replaces a queued one of the same name instead of
+// queueing behind it (see newBroadcast): a snapshot (full state, where only
+// the latest matters) is named by its type and scope, an event by its type,
+// scope and the subject its sender gives. memberlist finds a named message in
+// a map; one without a name made it walk the whole queue, under the mutex that
+// gossip and every ping and ack wait on. The queue is capped: it refuses
+// events of lower priority first, and never a snapshot (see enqueue).
 //
 // Messages too large for a UDP packet are sent directly to every member over
-// memberlist's reliable (TCP) channel. If the previous large snapshot of the
-// same type and scope is still being sent, a new snapshot is skipped: they are
-// periodic, so the next tick carries fresher state, and a slow peer must not
-// make sends pile up. Events are never skipped.
+// memberlist's reliable (TCP) channel, on a goroutine of their own. If the
+// previous large snapshot of the same type and scope is still being sent, a
+// new snapshot is skipped: they are periodic, so the next tick carries fresher
+// state, and a slow peer must not make sends pile up. An event is sent once
+// and never repeated, so one is dropped only when maxReliableEventSends large
+// events are being sent already: counted as send_busy, and warned about.
 //
 // The two paths do not keep order: a small snapshot still on the gossip queue
 // can arrive after a newer large one. Every message names its sender and a
 // snapshot carries a sequence number, so the receiver drops the older one (see
 // deliver). The message is marshalled once, so both paths carry the same.
-func (c *Cluster) send(msgType MessageType, scope string, data []byte, snapshot bool) error {
+func (c *Cluster) send(msgType MessageType, scope string, data []byte, mode sendMode) error {
+	snapshot := mode.snapshot
 	msg := GossipMessage{Type: msgType, Scope: scope, Node: c.localName(), Payload: json.RawMessage(data)}
 	if snapshot {
 		msg.Seq = c.seq.next(time.Now().UnixNano())
@@ -1230,13 +1353,10 @@ func (c *Cluster) send(msgType MessageType, scope string, data []byte, snapshot 
 	}
 
 	if len(msgBytes) <= maxGossipMessageSize {
-		c.broadcasts.QueueBroadcast(&broadcast{msg: msgBytes, kind: msgType, scope: scope, snapshot: snapshot})
+		c.enqueue(c.newBroadcast(msgType, scope, mode.subject, snapshot, msgBytes), mode)
 		return nil
 	}
 
-	// Only snapshots may be skipped while an earlier one is in flight. An event
-	// is sent once and never repeated, so skipping it would lose it; events are
-	// small in number (the callers bound their queues) and each gets its send.
 	release := func() {}
 	if snapshot {
 		flag, _ := c.reliableInFlight.LoadOrStore(handlerKey{msgType, scope}, new(atomic.Bool))
@@ -1247,6 +1367,17 @@ func (c *Cluster) send(msgType MessageType, scope string, data []byte, snapshot 
 			return nil
 		}
 		release = func() { inFlight.Store(false) }
+	} else {
+		if c.reliableEvents.Add(1) > maxReliableEventSends {
+			c.reliableEvents.Add(-1)
+			c.countDrop(msgType.String(), "send_busy")
+			c.warnOutgoingDrops(&c.sendBusyDrops, "send_busy", 1,
+				"cluster gossip: too many large messages being sent - dropping",
+				"limit", maxReliableEventSends,
+				"hint", "a member is slow or unreachable: each large message waits up to 10s for every member that does not answer")
+			return nil
+		}
+		release = func() { c.reliableEvents.Add(-1) }
 	}
 
 	concurrency.SafeGo(c.logger, "cluster-send-reliable", func() {
@@ -1258,12 +1389,16 @@ func (c *Cluster) send(msgType MessageType, scope string, data []byte, snapshot 
 		if ml == nil {
 			return
 		}
+		sendReliable := c.sendReliable
+		if sendReliable == nil {
+			sendReliable = ml.SendReliable
+		}
 		local := ml.LocalNode().Name
 		for _, node := range ml.Members() {
 			if node.Name == local {
 				continue
 			}
-			if err := ml.SendReliable(node, msgBytes); err != nil {
+			if err := sendReliable(node, msgBytes); err != nil {
 				c.logger.Debug("Failed to send cluster message to peer",
 					"peer", node.Name, "type", uint8(msgType), "bytes", len(msgBytes), "error", err)
 			}
@@ -1272,33 +1407,157 @@ func (c *Cluster) send(msgType MessageType, scope string, data []byte, snapshot 
 	return nil
 }
 
-// --- Helper Types ---
+// enqueue puts b on the gossip queue, in place of a queued message of the same
+// name. A new event is refused once the queue already holds its priority's
+// share of maxQueuedBroadcasts (Priority.queueLimit): counted as queue_full
+// under its type, and warned about. The shares keep room for what matters
+// more: the auth limiter's username statistics are refused at half the queue,
+// its failure counts at three quarters, its blocks and unblocks only when the
+// queue is full. Without a bound, a burst of auth events outran the drain, and
+// once the peers had stopped answering for a while nothing drained (see
+// maxQueuedBroadcasts). What is queued stays until gossip has sent it as often
+// as it sends a message.
+//
+// A replacement takes no room, so it is never refused, and neither is a
+// snapshot: its name, its type and scope, gives it one place at most, so
+// refusing it would bound nothing and only keep this node's connection counts
+// and rate-limit windows from its peers while the queue is full. A snapshot
+// takes its place like any message, and the queue holds at most
+// maxQueuedBroadcasts messages and one per snapshot type and scope. Blocks and
+// unblocks are not let past the cap: a client with many addresses causes as
+// many blocks, and unblocks come from the health API's unblock-ip, which asks
+// for no password unless health credentials are set, so neither is bounded by
+// what an operator does.
+//
+// memberlist's Prune would bound the queue too, but it sheds the messages sent
+// most often and then the SHORTEST: with nothing sent yet it keeps a flood of
+// longer username events and drops a new block or unblock the moment it is
+// queued.
+//
+// queueMu is held around every call into the queue, here, in GetBroadcasts
+// and where NewCluster queues the anchor, so queued, which Finished updates
+// from inside those calls, is only touched under it.
+func (c *Cluster) enqueue(b *broadcast, mode sendMode) {
+	c.queueMu.Lock()
+	_, replaces := c.queued[b.name]
+	queued := len(c.queued)
+	admit := replaces || mode.snapshot || queued < mode.prio.queueLimit()
+	if admit {
+		c.broadcasts.QueueBroadcast(b) // Finished of the message b replaces forgets its name
+		c.queued[b.name] = b
+	}
+	c.queueMu.Unlock()
+	if admit {
+		return
+	}
 
-// broadcast implements memberlist.Broadcast
-type broadcast struct {
-	msg      []byte
-	kind     MessageType
-	scope    string
-	snapshot bool // full-state message: a newer one of the same kind supersedes it
-	notify   chan<- struct{}
+	c.countDrop(b.kind.String(), "queue_full")
+	c.warnOutgoingDrops(&c.queueFullDrops, "queue_full", 1,
+		"cluster gossip queue full - dropping messages",
+		"queued", queued,
+		"limit", maxQueuedBroadcasts,
+		"hint", "no peer reachable, or more gossip than the cluster carries: auth rate-limit events (server.auth.rate_limit.cluster_sync_enabled) are the usual source; username statistics are refused first, blocks and unblocks last, snapshots never")
 }
 
-// Invalidates reports whether b makes an older queued broadcast pointless. A
-// snapshot supersedes any queued snapshot of the same kind and server scope,
-// which keeps the queue at one entry per kind and scope however fast snapshots
-// are produced.
+// queueAnchor keeps the gossip queue from ever being empty. memberlist's queue
+// (v0.5.3, the same in v0.7.0) numbers its messages from 1 again whenever it
+// is empty, and a message that then gets the transmit count, length and
+// number of one still queued overwrites it in the queue's tree: lost, while
+// its name still points at it, so replacing that name later deletes whatever
+// message holds the key. The queue empties for a moment when its only message
+// is replaced - routine once events about one subject replace each other -
+// and when gossip takes every queued message. The anchor is longer than any
+// packet, so it is never sent (GetBroadcasts offers less room), enqueue does
+// not count it, and its name is no message's (see newBroadcast). NewCluster
+// queues it once ml is set.
+type queueAnchor struct{}
+
+// queueAnchorSize is the length of the anchor's message: more than a UDP
+// packet carries.
+const queueAnchorSize = 1 << 16
+
+func (queueAnchor) Name() string { return "anchor" }
+
+func (a queueAnchor) Invalidates(other memberlist.Broadcast) bool {
+	o, ok := other.(memberlist.NamedBroadcast)
+	return ok && o.Name() == a.Name()
+}
+
+// Message is asked for once, when the anchor is queued: memberlist keeps the
+// length.
+func (queueAnchor) Message() []byte { return make([]byte, queueAnchorSize) }
+
+func (queueAnchor) Finished() {}
+
+// warnOutgoingDrops adds n to the messages dropped on their way out for reason
+// since the last warning about it (since), and warns at most every
+// dropWarnInterval, saying how many that was. The drops are counted by the
+// caller.
+func (c *Cluster) warnOutgoingDrops(since *atomic.Int64, reason string, n int, msg string, attrs ...any) {
+	since.Add(int64(n))
+	if !c.dropWarnings.allow(dropKey{kind: reason}, c.clock()) {
+		return
+	}
+	c.logger.Warn(msg, append([]any{"dropped", since.Swap(0)}, attrs...)...)
+}
+
+// --- Helper Types ---
+
+// broadcast is one message on the gossip queue. It is a memberlist
+// NamedBroadcast, so QueueBroadcast finds the queued message it replaces in a
+// map; for a plain Broadcast it walks the whole queue and asks every plain
+// message there whether the new one replaces it.
+type broadcast struct {
+	c    *Cluster // whose queue it is on: Finished frees its room there
+	name string
+	kind MessageType
+	msg  []byte
+}
+
+var _ memberlist.NamedBroadcast = (*broadcast)(nil)
+
+// newBroadcast makes msg, of kind for scope, a message for the gossip queue.
+// Its name is what a newer message replaces it by: a snapshot's is its type
+// and scope, an event's its type, scope and subject, and an event without a
+// subject gets a name of its own and is never replaced. The scope is quoted,
+// so no two scopes and subjects spell one name.
+func (c *Cluster) newBroadcast(kind MessageType, scope, subject string, snapshot bool, msg []byte) *broadcast {
+	var name string
+	switch {
+	case snapshot:
+		name = "snapshot " + kind.String() + " " + strconv.Quote(scope)
+	case subject != "":
+		name = "event " + kind.String() + " " + strconv.Quote(scope) + " " + subject
+	default:
+		name = "event #" + strconv.FormatUint(c.unnamed.Add(1), 10)
+	}
+	return &broadcast{c: c, name: name, kind: kind, msg: msg}
+}
+
+// Name is what b waits under on the queue (see newBroadcast).
+func (b *broadcast) Name() string {
+	return b.name
+}
+
+// Invalidates reports whether b replaces other: a message of the same name, as
+// memberlist requires of a NamedBroadcast (it compares the names itself and
+// does not call this for one).
 func (b *broadcast) Invalidates(other memberlist.Broadcast) bool {
-	o, ok := other.(*broadcast)
-	return ok && b.snapshot && o.snapshot && o.kind == b.kind && o.scope == b.scope
+	o, ok := other.(memberlist.NamedBroadcast)
+	return ok && o.Name() == b.name
 }
 
 func (b *broadcast) Message() []byte {
 	return b.msg
 }
 
+// Finished is called when memberlist stops sending b: sent as often as it
+// sends a message, or replaced by a newer one of its name. Either way b no
+// longer takes room on the queue. memberlist calls it from inside a call into
+// the queue, and every such call is made holding queueMu (see enqueue).
 func (b *broadcast) Finished() {
-	if b.notify != nil {
-		close(b.notify)
+	if b.c.queued[b.name] == b {
+		delete(b.c.queued, b.name)
 	}
 }
 

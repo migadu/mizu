@@ -97,7 +97,7 @@ func TestAudit_OversizedGossipIsDeliveredAndNotQueued(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
-	if n := c1.broadcasts.NumQueued(); n != 0 {
+	if n := c1.queuedBroadcasts(); n != 0 {
 		t.Fatalf("%d oversized messages left on the UDP gossip queue, want 0", n)
 	}
 }
@@ -120,18 +120,19 @@ func TestAudit_NewerSnapshotReplacesQueuedOne(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if n := c.broadcasts.NumQueued(); n > 2 {
+	if n := c.queuedBroadcasts(); n > 2 {
 		t.Fatalf("%d snapshots queued after 50 rounds of two kinds, want at most 2", n)
 	}
 
-	// Auth rate-limit messages are events, not snapshots: each one matters.
+	// Auth rate-limit messages are events, not snapshots: events about
+	// different subjects do not replace one another.
 	for i := 0; i < 5; i++ {
-		if err := c.BroadcastAuthRateLimit([]byte(`{"n":` + itoa(i) + `}`)); err != nil {
+		if err := c.BroadcastAuthRateLimit("USERNAME_FAILURE user"+itoa(i), PriorityLow, []byte(`{"n":`+itoa(i)+`}`)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if n := c.broadcasts.NumQueued(); n < 5 {
-		t.Fatalf("only %d messages queued; auth events must not invalidate one another", n)
+	if n := c.queuedBroadcasts(); n < 5 {
+		t.Fatalf("only %d messages queued; auth events about different subjects must not invalidate one another", n)
 	}
 }
 
@@ -164,7 +165,7 @@ func TestAudit_GossipIsRoutedPerServerScope(t *testing.T) {
 	if err := c1.Scoped("submission").BroadcastRateLimit([]byte(`{"from":"submission"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := c1.Scoped("submission").BroadcastAuthRateLimit([]byte(`{"auth":"submission"}`)); err != nil {
+	if err := c1.Scoped("submission").BroadcastAuthRateLimit("BLOCK_IP 192.0.2.1", PriorityHigh, []byte(`{"auth":"submission"}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := c1.Scoped("smtps").BroadcastConnectionState(bigJSONPayload(t, 20_000)); err != nil {
@@ -218,22 +219,65 @@ func keysOf(m map[string][]string) []string {
 }
 
 // Two servers' snapshots of the same type must not supersede each other on
-// the gossip queue.
+// the gossip queue. Every message waits under a name, and memberlist replaces
+// a queued message only with one of the same name: a snapshot is named by its
+// type and server, an event also by its subject.
 func TestAudit_SnapshotsOfDifferentScopesDoNotInvalidateEachOther(t *testing.T) {
-	a := &broadcast{kind: MessageTypeRateLimit, scope: "smtps", snapshot: true}
-	b := &broadcast{kind: MessageTypeRateLimit, scope: "submission", snapshot: true}
-	a2 := &broadcast{kind: MessageTypeRateLimit, scope: "smtps", snapshot: true}
+	c := offlineCluster(nil)
+	snap := func(kind MessageType, scope string) *broadcast { return c.newBroadcast(kind, scope, "", true, nil) }
+	event := func(scope, subject string) *broadcast {
+		return c.newBroadcast(MessageTypeAuthRateLimit, scope, subject, false, nil)
+	}
+
+	a := snap(MessageTypeRateLimit, "smtps")
+	b := snap(MessageTypeRateLimit, "submission")
+	a2 := snap(MessageTypeRateLimit, "smtps")
 	if a.Invalidates(b) || b.Invalidates(a) {
 		t.Fatal("snapshots from different server scopes must both be delivered")
 	}
 	if !a2.Invalidates(a) {
 		t.Fatal("a newer snapshot must still replace the older one of the same scope")
 	}
+	if snap(MessageTypeConnectionState, "smtps").Invalidates(a) {
+		t.Fatal("a snapshot of another type must not replace one")
+	}
+
+	e := event("smtps", "BLOCK_IP 192.0.2.1")
+	for _, other := range []*broadcast{
+		event("submission", "BLOCK_IP 192.0.2.1"), // another server
+		event("smtps", "BLOCK_IP 192.0.2.2"),      // another subject
+		event("smtps", "UNBLOCK_IP 192.0.2.1"),    // another type of event
+		event("smtps", ""),                        // no subject
+		a,                                         // a snapshot of the same server
+		c.newBroadcast(MessageTypeRateLimit, "smtps", "BLOCK_IP 192.0.2.1", false, nil), // another message type
+	} {
+		if other.Invalidates(e) || e.Invalidates(other) {
+			t.Errorf("%q and %q replace one another", other.name, e.name)
+		}
+	}
+	if !event("smtps", "BLOCK_IP 192.0.2.1").Invalidates(e) {
+		t.Error("a newer event about the same subject must replace the queued one")
+	}
+	if event("smtps", "").Invalidates(event("smtps", "")) {
+		t.Error("events without a subject must never replace one another")
+	}
+	// A scope cannot borrow another's names however it is spelled: the scope
+	// is quoted, so it ends where its quotes do. Unquoted, the first pair
+	// spelled one name; quoted without escaping, the second.
+	for _, pair := range [][2]*broadcast{
+		{event("a b", "c"), event("a", "b c")},
+		{event(`x" 1`, "y"), event("x", `1" y`)},
+	} {
+		if pair[0].name == pair[1].name || pair[0].Invalidates(pair[1]) {
+			t.Errorf("two different scopes and subjects share the name %q", pair[0].name)
+		}
+	}
 }
 
 // Review follow-up: the "skip while the previous large send is in flight" rule
 // is only sound for snapshots, where the next tick carries fresher state. An
-// event is sent once; skipping it loses it.
+// event is sent once; skipping it loses it. Up to maxReliableEventSends
+// (see TestAudit_LargeEventSendsAreBounded) are sent at once.
 func TestAudit_LargeEventsAreNotSkippedWhileAnotherIsInFlight(t *testing.T) {
 	c1, c2 := newTestPair(t, 17966, 17967)
 
@@ -251,7 +295,7 @@ func TestAudit_LargeEventsAreNotSkippedWhileAnotherIsInFlight(t *testing.T) {
 	const n = 20
 	for i := 0; i < n; i++ {
 		payload, _ := json.Marshal(map[string]string{"id": itoa(i), "pad": string(bytes.Repeat([]byte("u"), 2000))})
-		if err := c1.BroadcastAuthRateLimit(payload); err != nil {
+		if err := c1.BroadcastAuthRateLimit("USERNAME_FAILURE u"+itoa(i), PriorityLow, payload); err != nil {
 			t.Fatal(err)
 		}
 	}

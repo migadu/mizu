@@ -2,6 +2,8 @@ package config
 
 import (
 	"encoding/base64"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -76,5 +78,77 @@ func TestAudit_NegativeTimeoutsAndThresholdsAreRejected(t *testing.T) {
 		if err := cfg.Validate(); err == nil {
 			t.Errorf("%s = -1 was accepted", name)
 		}
+	}
+}
+
+// cluster_sync_enabled, sync_blocks and sync_failure_counts stay off unless the
+// config sets them, with the cluster enabled too: their comments promised
+// true, which nothing applied. Each failed AUTH gossips about two events, so
+// the sync stays opt-in. The generated example sets all three.
+func TestAudit_ClusterSyncIsOffUnlessSet(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(path, []byte(`
+[cluster]
+enabled = true
+addr = "192.0.2.10:7946"
+secret_key = "`+base64.StdEncoding.EncodeToString(make([]byte, 32))+`"
+
+[storage]
+backend = "filesystem"
+filesystem_path = "`+filepath.Join(dir, "spool")+`"
+
+[[server]]
+name = "submission"
+type = "submission"
+listen_addr = ":587"
+hostname = "mail.example.com"
+
+[server.tls]
+enabled = true
+mode = "starttls"
+
+[server.auth]
+enabled = true
+required = true
+url = "https://auth.example.com/check"
+
+[server.auth.rate_limit]
+enabled = true
+
+[server.delivery]
+url = "https://delivery.example.com/email"
+auth_token = "test-token"
+max_retry_attempts = 3
+http_timeout_seconds = 30
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig([]string{"--config", path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	rl := cfg.Servers[0].Auth.RateLimit
+	if !cfg.Cluster.Enabled || !rl.Enabled {
+		t.Fatalf("cluster enabled %v, auth rate limit enabled %v: the test needs both", cfg.Cluster.Enabled, rl.Enabled)
+	}
+	if rl.ClusterSyncEnabled || rl.SyncBlocks || rl.SyncFailureCounts {
+		t.Errorf("not set: cluster_sync_enabled %v, sync_blocks %v, sync_failure_counts %v; want all off",
+			rl.ClusterSyncEnabled, rl.SyncBlocks, rl.SyncFailureCounts)
+	}
+
+	example := filepath.Join(dir, "config.toml.example")
+	if err := SaveExample(example); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err = LoadConfig([]string{"--config", example}); err != nil {
+		t.Fatal(err)
+	}
+	if rl := cfg.Servers[0].Auth.RateLimit; !rl.ClusterSyncEnabled || !rl.SyncBlocks || !rl.SyncFailureCounts {
+		t.Errorf("generated example: cluster_sync_enabled %v, sync_blocks %v, sync_failure_counts %v; want all three set",
+			rl.ClusterSyncEnabled, rl.SyncBlocks, rl.SyncFailureCounts)
 	}
 }
