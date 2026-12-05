@@ -271,12 +271,16 @@ func (rl *RateLimiter) CheckRateLimit(sessionCtx SessionContext) error {
 	// A whitelisted sender is only as trustworthy as the MAIL FROM it was
 	// matched against. On an authenticated session that address has passed
 	// allowed_from, so the exemption covers every dimension of this stage.
-	// Unauthenticated, MAIL FROM is whatever the client typed: it lifts only
-	// the dimensions with a FROM or FROM_DOMAIN key (below; composite ones
-	// such as IP+FROM too), never one whose keys are all IP, TO or TO_DOMAIN -
-	// otherwise claiming a whitelisted address is a free pass through all rate
-	// limiting. The connect stage has no MAIL FROM, so no sender match lifts
-	// a "connections" dimension.
+	// Unauthenticated, MAIL FROM is whatever the client typed, so a match
+	// lifts only the dimensions keyed on the sender alone, every key FROM or
+	// FROM_DOMAIN (below): the limits on that sender's own volume. One that
+	// also has an IP, TO or TO_DOMAIN key, such as ["IP", "FROM"] or
+	// ["FROM", "TO"], is not lifted: it limits what one host sends, or one
+	// recipient receives, as that sender, and the client's word about the
+	// sender says nothing about the host or the recipient - lifting it would
+	// make claiming a whitelisted address a free pass through those limits.
+	// The connect stage has no MAIL FROM, so no sender match lifts a
+	// "connections" dimension.
 	senderWhitelisted := snapshot.matchesSender(sessionCtx.From)
 	if senderWhitelisted && sessionCtx.AuthenticatedUser != "" {
 		return nil // Whitelisted, verified sender
@@ -297,7 +301,7 @@ func (rl *RateLimiter) CheckRateLimit(sessionCtx SessionContext) error {
 		if dim.stage != sessionCtx.Stage {
 			continue
 		}
-		if senderWhitelisted && dimensionKeyedOnSender(dim.keys) {
+		if senderWhitelisted && dimensionKeyedSolelyOnSender(dim.keys) {
 			continue
 		}
 		compositeKey := rl.buildCompositeKey(dim.keys, sessionCtx)
@@ -351,16 +355,18 @@ func (rl *RateLimiter) CheckRateLimit(sessionCtx SessionContext) error {
 	return nil
 }
 
-// dimensionKeyedOnSender reports whether a dimension's key includes the
-// envelope sender (FROM or FROM_DOMAIN).
-func dimensionKeyedOnSender(keys []string) bool {
+// dimensionKeyedSolelyOnSender reports whether every key of a dimension is
+// the envelope sender (FROM or FROM_DOMAIN): the only dimensions an
+// unauthenticated whitelisted sender lifts (see CheckRateLimit).
+func dimensionKeyedSolelyOnSender(keys []string) bool {
 	for _, key := range keys {
 		switch strings.ToUpper(key) {
 		case "FROM", "FROM_DOMAIN":
-			return true
+		default:
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // buildCompositeKey builds a composite key from the specified dimension keys and session context

@@ -114,8 +114,8 @@ func TestRateLimiter_WhitelistFromFile(t *testing.T) {
 	}
 
 	cfg := oneDimConfig(1)
-	// A sender-keyed dimension too, so the Mail-stage checks below exercise a
-	// limit on the sender as well as per_ip (which counts messages).
+	// A dimension keyed on IP and sender too, so the Mail-stage checks below
+	// exercise a limit on the sender as well as per_ip (which counts messages).
 	cfg.Dimensions = append(cfg.Dimensions,
 		config.RateLimitDimension{Name: "per_ip_from", Keys: []string{"IP", "FROM"}, Limit: 1, WindowSeconds: 60})
 	cfg.WhitelistedIPsFile = ipsFile

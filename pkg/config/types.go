@@ -243,13 +243,13 @@ type ServerAuthRateLimitConfig struct {
 	// Protects shared IPs (corporate gateways) by blocking specific user+IP combinations
 	MaxAttemptsPerIPUsername int    `toml:"max_attempts_per_ip_username"` // Failures before blocking (default: 5)
 	IPUsernameBlockDuration  string `toml:"ip_username_block_duration"`   // Block duration (default: "15m")
-	IPUsernameWindowDuration string `toml:"ip_username_window_duration"`  // Sliding window for counting failures (default: "10m")
+	IPUsernameWindowDuration string `toml:"ip_username_window_duration"`  // Fixed window for counting failures: a failure more than this long after the window's first one starts a new window (default: "10m")
 
 	// TIER 2: Slow IP-Only Blocking
 	// Catches distributed attacks trying many usernames from same IP
 	MaxAttemptsPerIP int    `toml:"max_attempts_per_ip"` // Failures before blocking entire IP (default: 50)
 	IPBlockDuration  string `toml:"ip_block_duration"`   // Block duration (default: "30m")
-	IPWindowDuration string `toml:"ip_window_duration"`  // Sliding window for counting failures (default: "30m")
+	IPWindowDuration string `toml:"ip_window_duration"`  // Fixed window for counting failures, as ip_username_window_duration (default: "30m")
 
 	// TIER 3: Subnet Blocking
 	// Catches attackers rotating through sibling IPs (one failure per address,
@@ -549,7 +549,7 @@ func (s *ServerConfig) ApplyDefaults(defaults DefaultsConfig) {
 
 // RateLimitConfig holds rate limiting configuration
 type RateLimitConfig struct {
-	Enabled               bool `toml:"enabled"`                 // Enable rate limiting (default: true)
+	Enabled               bool `toml:"enabled"`                 // Enable rate limiting (default: false)
 	GossipEnabled         bool `toml:"gossip_enabled"`          // Share rate limit state across cluster via gossip (default: false)
 	GossipIntervalSeconds int  `toml:"gossip_interval_seconds"` // How often to gossip rate limit data in seconds (default: 5)
 	// Whitelisted IPs are exempt from ALL rate limit dimensions. Whitelisted
@@ -557,15 +557,16 @@ type RateLimitConfig struct {
 	// lift a "connections" dimension (charged at the greeting, before MAIL
 	// FROM). On an authenticated session, where MAIL FROM has passed
 	// allowed_from, a match lifts every other dimension. Unauthenticated, MAIL
-	// FROM is unverified: a match lifts only the dimensions with a FROM or
-	// FROM_DOMAIN key, composite ones included (keys = ["IP", "FROM"] too),
-	// and every dimension without one (IP, TO, TO_DOMAIN or a combination of
-	// them) still applies. Each kind accepts an inline array and/or an
-	// external file (one entry per line, blank lines and '#' comments
-	// ignored); the effective set is the union of both. Files are re-read
-	// automatically when they change on disk.
+	// FROM is unverified: a match lifts only the dimensions keyed on the
+	// sender alone (every key FROM or FROM_DOMAIN). One that also has an IP,
+	// TO or TO_DOMAIN key, such as keys = ["IP", "FROM"] or ["FROM", "TO"], is
+	// not lifted: it limits what one host sends, or one recipient receives, as
+	// that sender, and an unverified MAIL FROM vouches for neither. Each kind
+	// accepts an inline array and/or an external file (one entry per line,
+	// blank lines and '#' comments ignored); the effective set is the union of
+	// both. Files are re-read automatically when they change on disk.
 	WhitelistedIPs                 []string             `toml:"whitelisted_ips"`                   // IPs/CIDRs exempt from all rate limits (e.g., ["1.2.3.4", "10.0.0.0/8"])
-	WhitelistedDomains             []string             `toml:"whitelisted_domains"`               // Sender domains exempt from FROM / FROM_DOMAIN-keyed limits, and when authenticated from all but "connections" ones (e.g., ["example.com", "trusted.org"])
+	WhitelistedDomains             []string             `toml:"whitelisted_domains"`               // Sender domains exempt from limits keyed on the sender alone (FROM / FROM_DOMAIN), and when authenticated from all but "connections" ones (e.g., ["example.com", "trusted.org"])
 	WhitelistedSenders             []string             `toml:"whitelisted_senders"`               // Sender addresses, exempt like whitelisted_domains (e.g., ["admin@example.com"])
 	WhitelistedIPsFile             string               `toml:"whitelisted_ips_file"`              // Optional file of IPs/CIDRs, merged with whitelisted_ips and hot-reloaded
 	WhitelistedDomainsFile         string               `toml:"whitelisted_domains_file"`          // Optional file of sender domains, merged with whitelisted_domains and hot-reloaded

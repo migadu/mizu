@@ -133,6 +133,9 @@ url = "https://your-backend.example.com/email"
 auth_token = "${DELIVERY_AUTH_TOKEN}"
 # Authenticated user passed as X-Auth-User header
 
+[server.rate_limit]
+enabled = true
+
 [[server.rate_limit.dimensions]]
 name = "per_user_hourly"
 keys = ["AUTHENTICATED_USER"]

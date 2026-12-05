@@ -81,7 +81,7 @@ type Server struct {
 
 	httpServer      *http.Server
 	mux             *http.ServeMux
-	healthEnabled   bool   // Enable health endpoints (/health, /api/stats, /api/flush-cache)
+	healthEnabled   bool   // Serve /health and the admin API (/api/stats, /api/flush-cache, /api/renew-cert, /api/unblock-ip)
 	username        string // HTTP Basic Auth username (empty = no auth)
 	password        string // HTTP Basic Auth password
 	metricsEnabled  bool   // Enable Prometheus metrics endpoint

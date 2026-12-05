@@ -358,8 +358,11 @@ func TestRateLimiter_MultipleDimensions(t *testing.T) {
 	}
 }
 
-// TestRateLimiter_SlidingWindow tests that rate limits respect sliding windows
-func TestRateLimiter_SlidingWindow(t *testing.T) {
+// TestRateLimiter_FixedWindow tests that a key's count starts over once its
+// window has run out, and all at once (connectionWindow is a fixed window,
+// not a sliding one): units charged just before the reset are forgotten with
+// the rest, so a burst straddling it passes up to twice the limit.
+func TestRateLimiter_FixedWindow(t *testing.T) {
 	cfg := config.RateLimitConfig{
 		Enabled:               true,
 		GossipEnabled:         false,
@@ -400,6 +403,27 @@ func TestRateLimiter_SlidingWindow(t *testing.T) {
 	// Should be allowed again
 	if err := rl.CheckRateLimit(ctx); err != nil {
 		t.Fatalf("After window expiry, email should be allowed, got error: %v", err)
+	}
+
+	// Use up the new window, then let it run out at once: its start moved
+	// back by more than its length, while both of its units were charged
+	// just now. A sliding window would still count them; this one starts
+	// over and lets the limit through again straight away.
+	if err := rl.CheckRateLimit(ctx); err != nil {
+		t.Fatalf("2nd email of the new window should be allowed, got error: %v", err)
+	}
+	if err := rl.CheckRateLimit(ctx); err == nil {
+		t.Fatal("3rd email of the new window should be rate limited")
+	}
+	rl.mu.Lock()
+	for _, window := range rl.windows {
+		window.windowStart = window.windowStart.Add(-1100 * time.Millisecond)
+	}
+	rl.mu.Unlock()
+	for i := 0; i < 2; i++ {
+		if err := rl.CheckRateLimit(ctx); err != nil {
+			t.Fatalf("Email %d once the window has run out should be allowed, units charged just before included, got error: %v", i+1, err)
+		}
 	}
 }
 
@@ -659,8 +683,10 @@ func TestRateLimiter_WhitelistWithMultipleDimensions(t *testing.T) {
 
 	// A whitelisted sender on an authenticated session (MAIL FROM verified
 	// against allowed_from) bypasses both IP and FROM rate limits. The
-	// unauthenticated case, where only sender-keyed dimensions are lifted, is
-	// covered by TestAudit_ForgedWhitelistedSenderDoesNotBypassIPLimit.
+	// unauthenticated case, where only the dimensions keyed on the sender
+	// alone are lifted, is covered by
+	// TestAudit_ForgedWhitelistedSenderDoesNotBypassIPLimit and
+	// TestAudit_UnverifiedWhitelistedSenderLiftsOnlySenderOnlyDimensions.
 	ctx := SessionContext{
 		RemoteAddr:        "192.168.1.100:12345",
 		From:              "admin@trusted.com",

@@ -873,17 +873,24 @@ telnet localhost 25
 - Fixed window per dimension and key, not a sliding one (`connectionWindow`):
   the count starts over once `window_seconds` has passed since the window
   opened, so a burst straddling the reset can pass up to twice the limit
-  within one window's length
+  within one window's length (`TestRateLimiter_FixedWindow`)
 - Gossip-based cluster-wide enforcement (optional)
 - Whitelist support: IPs are exempted from ALL rate limit dimensions. Sender
   domains/addresses are matched against MAIL FROM, so they never lift a
   `connections` dimension (charged at the greeting, before MAIL FROM). On an
   authenticated session (MAIL FROM verified via `allowed_from`) a match lifts
   every other dimension; unauthenticated, MAIL FROM is whatever the client
-  typed, so a match lifts only the dimensions with a FROM or FROM_DOMAIN key,
-  composite ones included (`keys = ["IP", "FROM"]` too), and every dimension
-  without one (IP, TO, TO_DOMAIN or a combination of them) still applies
-  (`dimensionKeyedOnSender`). To let a relay peer past IP limits, whitelist its IPs
+  typed, so a match lifts only the dimensions keyed on the sender alone, every
+  key FROM or FROM_DOMAIN (`dimensionKeyedSolelyOnSender`). One that also has
+  an IP, TO or TO_DOMAIN key (`keys = ["IP", "FROM"]`, `["FROM", "TO"]`) is
+  not lifted: it limits what one host sends, or one recipient receives, as
+  that sender, and a typed MAIL FROM vouches for neither; lifting it made
+  claiming a whitelisted address a free pass through those limits. Tests:
+  `TestAudit_UnverifiedWhitelistedSenderLiftsOnlySenderOnlyDimensions`,
+  `TestAudit_WhitelistedSenderInASessionIsLiftedOnlyWhenLoggedIn`,
+  `TestAudit_WhitelistedSenderNeverLiftsAConnectionsDimension`,
+  `TestAudit_WhitelistedIPLiftsEveryDimension`. To let a relay peer past IP
+  limits, whitelist its IPs
   - `whitelisted_ips`: IPs/CIDRs bypass rate limits (e.g., ["1.2.3.4", "10.0.0.0/8"])
   - `whitelisted_domains`: Entire sender domains, exempt as above (e.g., ["trusted.com"])
   - `whitelisted_senders`: Specific sender addresses, exempt as above (e.g., ["admin@example.com"])

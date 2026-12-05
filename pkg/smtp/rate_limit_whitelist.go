@@ -13,8 +13,10 @@ import (
 // whitelistSnapshot is an immutable set of rate-limit whitelist entries. The
 // RateLimiter holds it behind an atomic pointer and swaps it wholesale when a
 // whitelist file changes, so CheckRateLimit reads it on the hot path without
-// locking. An IP match exempts the request from ALL rate limit dimensions; a
-// sender match exempts less, see CheckRateLimit.
+// locking. An IP match exempts the request from ALL rate limit dimensions. A
+// sender match lifts, on an authenticated session, every dimension of MAIL
+// FROM and RCPT TO, and otherwise only those keyed on the sender alone; see
+// CheckRateLimit.
 type whitelistSnapshot struct {
 	ipNets  []*net.IPNet    // Whitelisted IPs/CIDRs
 	domains map[string]bool // Lowercased sender domains

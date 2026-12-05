@@ -3,11 +3,14 @@ package smtp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"testing"
 	"time"
+
+	gosmtp "github.com/migadu/go-smtp"
 
 	"migadu/mizu/pkg/config"
 )
@@ -121,9 +124,11 @@ func TestAudit_ExpiredRateLimitWindowsAreNotGossiped(t *testing.T) {
 // free pass through all rate limiting.
 //
 // An unauthenticated MAIL FROM now only lifts the dimensions keyed on the
-// sender. That keeps the point of the whitelist (a trusted sender is not
-// throttled for its own volume) and gives a forger nothing: sender-keyed
-// limits can be dodged with any made-up address anyway.
+// sender alone (composite dimensions are covered by
+// TestAudit_UnverifiedWhitelistedSenderLiftsOnlySenderOnlyDimensions). That
+// keeps the point of the whitelist (a trusted sender is not throttled for its
+// own volume) and gives a forger no volume: a limit keyed on the sender alone
+// can be dodged with any made-up address anyway.
 func TestAudit_ForgedWhitelistedSenderDoesNotBypassIPLimit(t *testing.T) {
 	newLimiter := func() *RateLimiter {
 		return NewRateLimiter(config.RateLimitConfig{
@@ -191,4 +196,202 @@ func TestAudit_ForgedWhitelistedSenderDoesNotBypassIPLimit(t *testing.T) {
 			}
 		}
 	})
+}
+
+// whitelistedTrustedTOML whitelists the sender domain trusted.example: put it
+// in front of a [server.rate_limit] body such as oneDimensionTOML's.
+const whitelistedTrustedTOML = "whitelisted_domains = [\"trusted.example\"]\n"
+
+// askAs asks rl at stage from 203.0.113.9 with the context a session passes
+// there (see sessionAt): the sender from MAIL FROM on, logged in as that
+// sender when authenticated, and one recipient at RCPT TO.
+func askAs(rl *RateLimiter, stage RateLimitStage, from string, authenticated bool) error {
+	ctx := SessionContext{RemoteAddr: "203.0.113.9", Stage: stage}
+	if stage >= StageMail {
+		ctx.From = from
+		if authenticated {
+			ctx.AuthenticatedUser = from
+		}
+	}
+	if stage == StageRcpt {
+		ctx.To = []string{"victim@example.net"}
+	}
+	return rl.CheckRateLimit(ctx)
+}
+
+// PR #29 review: A10 was meant to let an unverified whitelisted sender lift
+// only the FROM / FROM_DOMAIN dimensions, never IP or recipient limits. It
+// lifted every dimension with a FROM or FROM_DOMAIN key, composite ones
+// included, so a client that put a whitelisted address in MAIL FROM was not
+// limited by ["IP", "FROM"] (mail as that address from one host) or
+// ["FROM", "TO"] (mail as that address to one recipient). Unauthenticated, a
+// sender match now lifts a dimension only when every one of its keys is FROM
+// or FROM_DOMAIN. Authenticated, MAIL FROM has passed allowed_from, and the
+// match lifts every dimension of MAIL FROM and RCPT TO, as before.
+//
+// Each case has a limit of 1 and asks twice at the dimension's own stage: the
+// whitelisted sender is refused the second time unless the dimension is
+// lifted, and another sender always is, so the dimension does apply.
+func TestAudit_UnverifiedWhitelistedSenderLiftsOnlySenderOnlyDimensions(t *testing.T) {
+	for _, tc := range []struct {
+		keys          string // TOML array
+		unit          string // "" = the default for the keys
+		authenticated bool
+		lifted        bool
+	}{
+		// Keyed on the sender alone: lifted, logged in or not.
+		{keys: `["FROM"]`, lifted: true},
+		{keys: `["FROM_DOMAIN"]`, lifted: true},
+		{keys: `["FROM", "FROM_DOMAIN"]`, lifted: true},
+		{keys: `["from", "From_Domain"]`, lifted: true}, // keys are case-insensitive
+		{keys: `["FROM"]`, unit: "recipients", lifted: true},
+		// Another key as well: the client's word about the sender says
+		// nothing about a host or a recipient.
+		{keys: `["IP", "FROM"]`},               // was lifted
+		{keys: `["FROM_DOMAIN", "IP"]`},        // was lifted
+		{keys: `["FROM", "TO"]`},               // was lifted
+		{keys: `["FROM_DOMAIN", "TO_DOMAIN"]`}, // was lifted
+		{keys: `["IP"]`},
+		{keys: `["TO"]`},
+		// Logged in: every dimension of MAIL FROM and RCPT TO.
+		{keys: `["IP", "FROM"]`, authenticated: true, lifted: true},
+		{keys: `["FROM", "TO"]`, authenticated: true, lifted: true},
+		{keys: `["IP"]`, authenticated: true, lifted: true},
+		{keys: `["TO"]`, authenticated: true, lifted: true},
+	} {
+		name := tc.keys
+		if tc.unit != "" {
+			name += " unit=" + tc.unit
+		}
+		if tc.authenticated {
+			name += " authenticated"
+		}
+		t.Run(name, func(t *testing.T) {
+			for _, sender := range []string{"ceo@trusted.example", "someone@example.org"} {
+				rl := rateLimiterFromTOML(t, whitelistedTrustedTOML+oneDimensionTOML(tc.keys, 1, tc.unit))
+				stage := rl.dimensions[0].stage
+				lifted := tc.lifted && sender == "ceo@trusted.example"
+				for ask := 1; ask <= 2; ask++ {
+					err := askAs(rl, stage, sender, tc.authenticated)
+					if refused, want := err != nil, ask == 2 && !lifted; refused != want {
+						t.Errorf("%s, ask %d at %s: err = %v, want refused = %v", sender, ask, stageNames[stage], err, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+// The same rule through Session.Mail and Session.Rcpt, which hand the limiter
+// the session's login: logged in, MAIL FROM has passed allowed_from and a
+// whitelisted sender lifts ["IP", "FROM"] and ["FROM", "TO"]; without a login
+// it lifts neither. The login need not be the sender: an account that
+// allowed_from lets send as it (an alias, a shared address) lifts them too.
+func TestAudit_WhitelistedSenderInASessionIsLiftedOnlyWhenLoggedIn(t *testing.T) {
+	const sender, rcpt = "ceo@trusted.example", "victim@example.net"
+	logins := []string{
+		sender,              // logged in as the sender
+		"alice@example.org", // logged in as an account allowed to send as it
+		"",                  // not logged in
+	}
+	for _, tc := range []struct {
+		keys string // TOML array
+		send func(*Session) error
+	}{
+		{`["IP", "FROM"]`, func(s *Session) error {
+			defer s.Reset()
+			return s.Mail(context.Background(), sender, nil)
+		}},
+		{`["FROM", "TO"]`, func(s *Session) error {
+			defer s.Reset()
+			if err := s.Mail(context.Background(), sender, nil); err != nil {
+				return fmt.Errorf("MAIL FROM: %w", err)
+			}
+			return s.Rcpt(context.Background(), rcpt, nil)
+		}},
+	} {
+		for _, login := range logins {
+			t.Run(fmt.Sprintf("%s login=%q", tc.keys, login), func(t *testing.T) {
+				s := &Session{
+					serverConfig: &config.ServerConfig{Name: "t", Type: "relay", Hostname: "mx.example.com"},
+					globalConfig: &config.Config{Local: true}, // no SPF or MX lookups
+					Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+					remoteAddr:   "203.0.113.9",
+					ctx:          context.Background(),
+					helo:         "client.example.org",
+					commandState: stateHelo,
+					to:           []string{},
+					rateLimiter:  rateLimiterFromTOML(t, whitelistedTrustedTOML+oneDimensionTOML(tc.keys, 1, "")),
+				}
+				if login != "" {
+					s.authenticator = &masterAuthenticator{login: login, identity: login, allowed: []string{sender}}
+					s.isAuthenticated, s.authenticatedUser = true, login
+				}
+				if err := tc.send(s); err != nil {
+					t.Fatalf("first message: %v", err)
+				}
+				var smtpErr *gosmtp.SMTPError
+				switch err := tc.send(s); {
+				case login != "" && err != nil:
+					t.Errorf("second message, logged in as %s: %v, want it accepted", login, err)
+				case login == "" && !(errors.As(err, &smtpErr) && smtpErr.Code == 421):
+					t.Errorf("second message, not logged in: err = %v, want the 421 rate-limit refusal", err)
+				}
+			})
+		}
+	}
+}
+
+// A sender match never lifts a connections dimension: NewSession charges it
+// when a greeting opens a session, before any MAIL FROM, and asks with the
+// peer address alone. A session that sends as a whitelisted sender, logged in
+// or not, has still cost its address a connection.
+func TestAudit_WhitelistedSenderNeverLiftsAConnectionsDimension(t *testing.T) {
+	for _, authenticated := range []bool{false, true} {
+		t.Run(fmt.Sprintf("authenticated=%v", authenticated), func(t *testing.T) {
+			rl := rateLimiterFromTOML(t, whitelistedTrustedTOML+oneDimensionTOML(`["IP"]`, 1, "connections"))
+			if err := askAs(rl, StageConnect, "", false); err != nil {
+				t.Fatalf("first session: %v", err)
+			}
+			for _, stage := range []RateLimitStage{StageMail, StageRcpt} {
+				if err := askAs(rl, stage, "ceo@trusted.example", authenticated); err != nil {
+					t.Fatalf("%s as the whitelisted sender: %v", stageNames[stage], err)
+				}
+			}
+			if askAs(rl, StageConnect, "", false) == nil {
+				t.Fatal("second session from the address at a limit of 1 connection was not refused")
+			}
+		})
+	}
+}
+
+// A whitelisted IP lifts every dimension at every stage, even for a sender
+// that is neither whitelisted nor logged in.
+func TestAudit_WhitelistedIPLiftsEveryDimension(t *testing.T) {
+	const dimensions = "enabled = true\n" +
+		"[[dimensions]]\nname = \"connections-per-ip\"\nkeys = [\"IP\"]\nlimit = 1\nunit = \"connections\"\n" +
+		"[[dimensions]]\nname = \"messages-per-ip\"\nkeys = [\"IP\"]\nlimit = 1\n" +
+		"[[dimensions]]\nname = \"per-ip-sender\"\nkeys = [\"IP\", \"FROM\"]\nlimit = 1\n" +
+		"[[dimensions]]\nname = \"per-sender\"\nkeys = [\"FROM\"]\nlimit = 1\n" +
+		"[[dimensions]]\nname = \"per-sender-recipient\"\nkeys = [\"FROM\", \"TO\"]\nlimit = 1\n" +
+		"[[dimensions]]\nname = \"per-recipient\"\nkeys = [\"TO\"]\nlimit = 1\n"
+	for _, tc := range []struct {
+		whitelist string
+		lifted    bool
+	}{
+		{`["203.0.113.0/24"]`, true}, // askAs asks from 203.0.113.9
+		{`["198.51.100.0/24"]`, false},
+	} {
+		t.Run("whitelisted_ips = "+tc.whitelist, func(t *testing.T) {
+			rl := rateLimiterFromTOML(t, "whitelisted_ips = "+tc.whitelist+"\n"+dimensions)
+			for _, stage := range []RateLimitStage{StageConnect, StageMail, StageRcpt} {
+				for ask := 1; ask <= 2; ask++ {
+					err := askAs(rl, stage, "someone@example.org", false)
+					if refused, want := err != nil, ask == 2 && !tc.lifted; refused != want {
+						t.Errorf("ask %d at %s: err = %v, want refused = %v", ask, stageNames[stage], err, want)
+					}
+				}
+			}
+		})
+	}
 }

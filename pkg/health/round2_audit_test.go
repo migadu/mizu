@@ -91,3 +91,23 @@ func TestAudit_ACMEHandlerSetAfterStartIsServed(t *testing.T) {
 		t.Fatalf("status %d, want the ACME handler's reply", w.Code)
 	}
 }
+
+// healthEnabled serves /health and the whole admin API; without it none of
+// them is served. The ACME challenge route is served either way.
+func TestServer_HealthEnabledServesHealthAndTheAdminAPI(t *testing.T) {
+	paths := []string{"/health", "/api/stats", "/api/flush-cache", "/api/renew-cert", "/api/unblock-ip"}
+	for _, enabled := range []bool{true, false} {
+		s := NewServer("127.0.0.1:0", nil)
+		s.SetHealthEnabled(enabled)
+		s.Start()
+		for _, path := range paths {
+			if _, pattern := s.mux.Handler(httptest.NewRequest(http.MethodPost, path, nil)); (pattern != "") != enabled {
+				t.Errorf("health enabled = %v: %s served = %v", enabled, path, pattern != "")
+			}
+		}
+		if _, pattern := s.mux.Handler(httptest.NewRequest(http.MethodGet, "/.well-known/acme-challenge/token", nil)); pattern == "" {
+			t.Errorf("health enabled = %v: the ACME challenge route is not served", enabled)
+		}
+		s.Stop(context.Background())
+	}
+}
