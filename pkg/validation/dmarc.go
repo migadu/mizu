@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/mail"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,8 +22,137 @@ import (
 // dmarcLookup is a function variable that can be replaced in tests for mocking.
 // The lookupTXT argument is used to perform the underlying DNS TXT query so the
 // caller's configured DNS resolver is honored.
-var dmarcLookup = func(domain string, lookupTXT func(string) ([]string, error)) (*dmarc.Record, error) {
-	return dmarc.LookupWithOptions(domain, &dmarc.LookupOptions{LookupTXT: lookupTXT})
+var dmarcLookup = lookupDMARCRecord
+
+// lookupDMARCRecord queries one domain's DMARC record through go-msgauth (RFC
+// 7489 section 6.6.3, steps 1 and 2), whose errors it passes on:
+// dmarc.ErrNoPolicy when the domain publishes no DMARC record, a temporary
+// failure (dmarc.IsTempFail), or another error when the lookup failed for good.
+//
+// go-msgauth also fails on a v=DMARC1 record it cannot parse, and that is not
+// "no record": the domain does publish one. Such a record is judged by
+// unusableDMARCRecord instead.
+func lookupDMARCRecord(domain string, lookupTXT func(string) ([]string, error)) (*dmarc.Record, error) {
+	var answer []string
+	answered := false
+	record, err := dmarc.LookupWithOptions(domain, &dmarc.LookupOptions{
+		LookupTXT: func(name string) ([]string, error) {
+			txts, err := lookupTXT(name)
+			answer, answered = txts, err == nil
+			return txts, err
+		},
+	})
+	if err == nil || !answered || errors.Is(err, dmarc.ErrNoPolicy) {
+		return record, err
+	}
+	// The name answered, so the error is go-msgauth refusing a record.
+	return unusableDMARCRecord(answer)
+}
+
+// unusableDMARCRecord applies RFC 7489 section 6.6.3 to a TXT answer that holds
+// a record go-msgauth refused to parse. The domain's record is the first one
+// that starts with "v=" and whose v tag is DMARC1, as go-msgauth takes the
+// first from an answer it can parse (step 5 would discard two; open):
+//
+//   - If go-msgauth can parse it, the record it refused was a malformed one of
+//     another kind ("v=spf1 a; mx") ahead of it in the answer, which step 2
+//     discards. The DMARC1 record applies, as it does in the other order.
+//   - Without a valid p tag, or with an invalid sp tag (step 6), it is read as
+//     v=DMARC1; p=none when its rua tag holds a syntactically valid URI, and
+//     asks for no DMARC processing otherwise: an error that is not
+//     dmarc.ErrNoPolicy, so the caller neither enforces a policy nor looks one
+//     up at the organizational domain.
+//   - With valid p and sp, go-msgauth refused the record for one of two
+//     reasons, and RFC 7489 would apply p either way. A tag go-msgauth
+//     refuses (ri=0, which RFC 7489's ABNF allows; pct=150, outside section
+//     6.3's 0-100; adkim=relaxed; a piece without "="). Or a policy written
+//     in upper case (p=Reject): that is a valid p as written, since section
+//     6.4's ABNF literals ignore case, and only go-msgauth's case-sensitive
+//     parse refuses it. go-msgauth's parser can do neither, so the record
+//     stays unusable, the same error as above, whatever its rua. Both are
+//     open: applying p would add rejections.
+//
+// An answer without such a record is dmarc.ErrNoPolicy (step 2 discards the
+// rest): go-msgauth errors on a malformed record that starts with "v=" before
+// it reads the version, even one that is not DMARC's.
+func unusableDMARCRecord(answer []string) (*dmarc.Record, error) {
+	for _, txt := range answer {
+		if !strings.HasPrefix(txt, "v=") {
+			continue
+		}
+		tags := dmarcTags(txt)
+		if tags["v"] != "DMARC1" {
+			continue
+		}
+		record, err := dmarc.Parse(txt)
+		if err == nil {
+			// A record go-msgauth never reached: the one it refused
+			// was not a DMARC record.
+			return record, nil
+		}
+		sp, hasSP := tags["sp"]
+		noValidPolicy := !isDMARCPolicy(tags["p"]) || hasSP && !isDMARCPolicy(sp)
+		if noValidPolicy && hasDMARCReportURI(tags["rua"]) {
+			return &dmarc.Record{
+				Policy:        dmarc.PolicyNone,
+				DKIMAlignment: dmarc.AlignmentRelaxed,
+				SPFAlignment:  dmarc.AlignmentRelaxed,
+			}, nil
+		}
+		return nil, fmt.Errorf("unusable DMARC record: %w", err)
+	}
+	return nil, dmarc.ErrNoPolicy
+}
+
+// dmarcTags splits a DMARC record into its tags as go-msgauth does (";"
+// between tags, "=" between name and value, spaces around both trimmed),
+// except that a piece without "=" is skipped rather than failing the whole
+// record. Names are case-sensitive, as in the DKIM tag-value syntax that RFC
+// 7489 section 6.3 uses (RFC 6376 section 3.2): "P=reject" is an unknown tag,
+// so such a record has no p.
+func dmarcTags(txt string) map[string]string {
+	tags := make(map[string]string)
+	for _, part := range strings.Split(txt, ";") {
+		if name, value, ok := strings.Cut(part, "="); ok {
+			tags[strings.TrimSpace(name)] = strings.TrimSpace(value)
+		}
+	}
+	return tags
+}
+
+// isDMARCPolicy reports whether s is a value the p and sp tags allow (RFC 7489
+// section 6.4, whose ABNF literals ignore case).
+func isDMARCPolicy(s string) bool {
+	return strings.EqualFold(s, "none") || strings.EqualFold(s, "quarantine") || strings.EqualFold(s, "reject")
+}
+
+// hasDMARCReportURI reports whether a rua tag's value, a comma-separated list,
+// holds at least one syntactically valid DMARC URI (RFC 7489 section 6.4): a
+// URI with a scheme, something after the scheme and no space, optionally
+// followed by "!" and a size limit (a decimal number and an optional k, m, g
+// or t, in either case). A "!" inside the URI itself must be percent-encoded,
+// so a "!" without a size limit after it makes the URI invalid. A bare scheme
+// ("mailto:") names no one to report to and counts as no URI, which is
+// stricter than RFC 3986's grammar.
+func hasDMARCReportURI(rua string) bool {
+	for _, uri := range strings.Split(rua, ",") {
+		uri = strings.TrimSpace(uri)
+		if base, limit, ok := strings.Cut(uri, "!"); ok {
+			digits := strings.TrimRight(limit, "kmgtKMGT")
+			if len(limit)-len(digits) > 1 {
+				continue
+			}
+			if _, err := strconv.ParseUint(digits, 10, 64); err != nil {
+				continue
+			}
+			uri = base
+		}
+		u, err := url.Parse(uri)
+		if err == nil && u.Scheme != "" && (u.Opaque != "" || u.Host != "" || u.Path != "") && !strings.ContainsRune(uri, ' ') {
+			return true
+		}
+	}
+	return false
 }
 
 // DMARCResult represents the result of DMARC validation
@@ -32,7 +163,7 @@ type DMARCResult struct {
 	SPFAligned     bool     // Whether SPF passed AND domain aligned with From header
 	DKIMAligned    bool     // Whether DKIM passed AND domain aligned with From header
 	FailureReasons []string // List of reasons why validation failed
-	NoDMARCRecord  bool     // Whether domain has no DMARC record
+	NoDMARCRecord  bool     // Whether no DMARC policy applies: none published, an unusable record, or a failed lookup
 	ShouldBeJunk   bool     // Whether message should be marked as junk (no DMARC + SPF/DKIM failure)
 }
 
@@ -50,6 +181,17 @@ const DNSLookupTimeout = 5 * time.Second
 // Maximum age for DKIM signatures (reject signatures older than this)
 // RFC 6376 recommends rejecting signatures older than a few days to prevent replay attacks
 const MaxDKIMSignatureAge = 7 * 24 * time.Hour // 7 days
+
+// MaxDKIMClockSkew is how far ahead of this host's clock a signature's t= may
+// be. Signer and verifier clocks routinely differ by seconds; with no
+// allowance a valid signature made "one second from now" was thrown away.
+const MaxDKIMClockSkew = 5 * time.Minute
+
+// maxDKIMVerifications caps how many DKIM signatures of one message are
+// verified. Each costs a goroutine, a DNS TXT lookup and a hash over the body,
+// and the count is otherwise sender-controlled. Signatures beyond the cap are
+// ignored (go-msgauth verifies the first N); real mail carries a handful.
+const maxDKIMVerifications = 10
 
 // TXTResolver is the minimal interface CheckDMARC needs to perform TXT lookups
 // for both the DMARC policy record and DKIM key records.
@@ -110,24 +252,35 @@ func CheckDMARC(ctx context.Context, rawEmail string, spfResult *SPFResult, quar
 		}, nil
 	}
 
-	// Parse From address to get domain
-	fromAddrs, err := mail.ParseAddressList(fromHeader)
+	// Exactly one From header (RFC 5322 section 3.6). With several, which one
+	// a mail client shows is up to the client; evaluating the first let a
+	// message pass on the attacker's domain while displaying another.
+	if len(msg.Header["From"]) > 1 {
+		return unparseableFromResult("multiple From headers"), nil
+	}
+
+	// Parse From address to get domain with the submission check's parser and
+	// a stricter rule for the name (parseFromForDMARC): a display name encoded
+	// in any charset, in front of an angle-addr, in a comment or as a group's
+	// name, still yields its address, and so does a name left unquoted with
+	// specials but no '@' or '>' in it. net/mail's default parser fails the
+	// address when the display name begins with an encoded word in a charset
+	// other than UTF-8, US-ASCII and ISO-8859-1, which junked such mail even
+	// when it was aligned, and let a spoof of a p=reject domain off with junk.
+	fromAddrs, err := parseFromForDMARC(fromHeader)
 	if err != nil || len(fromAddrs) == 0 {
-		return &DMARCResult{
-			Pass:           false,
-			Policy:         "none",
-			FailureReasons: []string{"invalid From header format"},
-		}, nil
+		return unparseableFromResult("invalid From header format"), nil
+	}
+	// One author address. RFC 7489 section 6.6.1: a From with several
+	// addresses has no single domain to evaluate; same hole as above.
+	if len(fromAddrs) > 1 {
+		return unparseableFromResult("multiple addresses in From header"), nil
 	}
 
 	fromAddr := fromAddrs[0].Address
 	parts := strings.Split(fromAddr, "@")
-	if len(parts) != 2 {
-		return &DMARCResult{
-			Pass:           false,
-			Policy:         "none",
-			FailureReasons: []string{"invalid From address format"},
-		}, nil
+	if len(parts) != 2 || parts[1] == "" {
+		return unparseableFromResult("invalid From address format"), nil
 	}
 	fromDomain := parts[1]
 
@@ -172,6 +325,27 @@ func CheckDMARC(ctx context.Context, rawEmail string, spfResult *SPFResult, quar
 
 	// Look up DMARC policy via DNS TXT record (_dmarc.domain.com)
 	record, err := dmarcLookup(fromDomain, lookupTXT)
+
+	// RFC 7489 §6.6.3 step 3: with no record at the From domain itself, the
+	// policy of its organizational domain applies - and for a subdomain that is
+	// the sp= tag when present, p= otherwise. Without this fallback any made-up
+	// subdomain of a p=reject domain counted as "no DMARC record".
+	//
+	// Only then. A record the From domain does publish is its policy even when
+	// it cannot be used (step 6, unusableDMARCRecord): falling back applied the
+	// parent's p=reject to a misspelt p= of the subdomain's own. And a failed
+	// lookup, temporary or not, does not say the From domain has no record: it
+	// may publish its own, more lenient policy.
+	fromOrgRecord := false
+	if errors.Is(err, dmarc.ErrNoPolicy) {
+		if orgDomain := getOrganizationalDomain(fromDomain); orgDomain != "" && orgDomain != normalizeDomain(fromDomain) {
+			if orgRecord, orgErr := dmarcLookup(orgDomain, lookupTXT); orgErr == nil {
+				logger.Debug("Using organizational domain DMARC record", "domain", fromDomain, "org_domain", orgDomain)
+				record, err, fromOrgRecord = orgRecord, nil, true
+			}
+		}
+	}
+
 	noDMARCRecord := false
 	if err != nil {
 		logger.Debug("DMARC lookup failed", "domain", fromDomain, "error", err)
@@ -182,15 +356,23 @@ func CheckDMARC(ctx context.Context, rawEmail string, spfResult *SPFResult, quar
 	} else {
 		// Set the DMARC policy
 		result.Policy = string(record.Policy)
+		if fromOrgRecord && record.SubdomainPolicy != "" {
+			result.Policy = string(record.SubdomainPolicy)
+		}
 	}
 
 	// Verify DKIM signatures using the same resolver-aware TXT lookup
 	reader := strings.NewReader(rawEmail)
 	verifyOpts := &dkim.VerifyOptions{
-		LookupTXT: lookupTXT,
+		LookupTXT:        lookupTXT,
+		MaxVerifications: maxDKIMVerifications,
 	}
 	verifications, err := dkim.VerifyWithOptions(reader, verifyOpts)
-	if err != nil && err != io.EOF {
+	if errors.Is(err, dkim.ErrTooManySignatures) {
+		// Not a verification failure: the first maxDKIMVerifications
+		// signatures were verified and are judged below as usual.
+		logger.Debug("DKIM signatures beyond the verification cap ignored", "cap", maxDKIMVerifications, "from_domain", fromDomain)
+	} else if err != nil && err != io.EOF {
 		logger.Warn("DKIM verification error", "error", err, "from_domain", fromDomain)
 		result.FailureReasons = append(result.FailureReasons, fmt.Sprintf("DKIM verification error: %v", err))
 	}
@@ -224,30 +406,14 @@ func CheckDMARC(ctx context.Context, rawEmail string, spfResult *SPFResult, quar
 			}
 
 			// Check signature age to prevent replay attacks
-			if !v.Time.IsZero() {
-				signatureAge := time.Since(v.Time)
-				if signatureAge > MaxDKIMSignatureAge {
-					logger.Warn("DKIM signature too old",
-						"domain", v.Domain,
-						"identifier", v.Identifier,
-						"age", signatureAge,
-						"max_age", MaxDKIMSignatureAge,
-						"signature_time", v.Time)
-					result.FailureReasons = append(result.FailureReasons,
-						fmt.Sprintf("DKIM signature too old: %v (max: %v)", signatureAge.Round(time.Hour), MaxDKIMSignatureAge))
-					continue // Skip this signature, try others
-				}
-				if signatureAge < 0 {
-					// Signature timestamp is in the future
-					logger.Warn("DKIM signature timestamp in future",
-						"domain", v.Domain,
-						"identifier", v.Identifier,
-						"signature_time", v.Time,
-						"time_offset", -signatureAge)
-					result.FailureReasons = append(result.FailureReasons,
-						"DKIM signature timestamp is in the future")
-					continue
-				}
+			if problem := dkimTimestampProblem(v.Time, time.Now()); problem != "" {
+				logger.Warn("DKIM signature timestamp not acceptable",
+					"domain", v.Domain,
+					"identifier", v.Identifier,
+					"signature_time", v.Time,
+					"problem", problem)
+				result.FailureReasons = append(result.FailureReasons, problem)
+				continue // Skip this signature, try others
 			}
 
 			// Check signature expiration
@@ -377,12 +543,56 @@ func CheckDMARC(ctx context.Context, rawEmail string, spfResult *SPFResult, quar
 	return result, nil
 }
 
+// dkimTimestampProblem returns why a signature's t= timestamp makes it
+// unusable, or "" if it is fine. A missing timestamp is fine.
+func dkimTimestampProblem(signed, now time.Time) string {
+	if signed.IsZero() {
+		return ""
+	}
+	age := now.Sub(signed)
+	if age > MaxDKIMSignatureAge {
+		return fmt.Sprintf("DKIM signature too old: %v (max: %v)", age.Round(time.Hour), MaxDKIMSignatureAge)
+	}
+	if age < -MaxDKIMClockSkew {
+		return "DKIM signature timestamp is in the future"
+	}
+	return ""
+}
+
+// unparseableFromResult is the verdict for a From header no domain can be
+// extracted from. There is no domain, so there is no policy to look up - but
+// that must not read as "nothing to enforce": returning a bare Policy "none"
+// let a spoofer skip a p=reject domain's policy by breaking the header syntax
+// slightly (lenient MUAs still show the address). The message is marked as
+// junk, the same treatment as an unauthenticated message from a domain with no
+// DMARC record.
+func unparseableFromResult(reason string) *DMARCResult {
+	return &DMARCResult{
+		Pass:           false,
+		Policy:         "none",
+		ShouldBeJunk:   true,
+		FailureReasons: []string{reason, "From header has no single parseable domain - marking as junk"},
+	}
+}
+
+// normalizeDomain lowercases a domain and drops the root label's trailing dot,
+// so "Example.COM." and "example.com" compare equal.
+func normalizeDomain(domain string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+}
+
 // isAligned checks if two domains are aligned according to DMARC rules
 // Alignment ensures the authenticated domain matches the visible From domain
 func isAligned(fromDomain, authDomain string, strict bool) bool {
 	// Normalize domains for comparison
-	fromDomain = strings.ToLower(strings.TrimSpace(fromDomain))
-	authDomain = strings.ToLower(strings.TrimSpace(authDomain))
+	fromDomain = normalizeDomain(fromDomain)
+	authDomain = normalizeDomain(authDomain)
+
+	// An absent domain aligns with nothing - in particular not with another
+	// absent domain.
+	if fromDomain == "" || authDomain == "" {
+		return false
+	}
 
 	if strict {
 		// Strict alignment requires exact domain match
@@ -399,7 +609,14 @@ func isAligned(fromDomain, authDomain string, strict bool) bool {
 // getOrganizationalDomain returns the organizational domain using the Public Suffix List.
 // This correctly handles multi-level TLDs like .co.uk.
 func getOrganizationalDomain(domain string) string {
-	eTLD, _ := publicsuffix.EffectiveTLDPlusOne(domain)
-	// On error (e.g., for "localhost"), it returns the original domain, which is fine.
-	return eTLD
+	domain = normalizeDomain(domain)
+	org, err := publicsuffix.EffectiveTLDPlusOne(domain)
+	if err != nil || org == "" {
+		// EffectiveTLDPlusOne fails - and returns "" - for a name that is
+		// itself a public suffix ("gov.in", "github.io") and for malformed
+		// names. Such a domain is its own organizational domain. Returning ""
+		// here made every such pair compare equal under relaxed alignment.
+		return domain
+	}
+	return org
 }

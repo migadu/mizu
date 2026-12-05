@@ -553,3 +553,54 @@ func TestAuthRateLimiter_TwoTierBlocking_DistributedAttack(t *testing.T) {
 
 	t.Logf("✓ Tier 2 (IP-only blocking) catches distributed attacks trying many users from same IP")
 }
+
+// ip_username_window_duration and ip_window_duration are fixed windows opened
+// by a failure: a failure more than a window after the window's first one
+// starts a new window, whatever came in between. Three failures inside one
+// window reach a limit of 3; with the third just past the first one's window
+// they do not, although the last two are a minute apart. Each window gets a
+// limiter of its own, fed only through its own tier: CanAttemptAuth answers
+// for every tier, so the other tier's blocks on the same addresses would
+// otherwise hide this one's, or be blamed on it.
+func TestAuthRateLimiterFailureWindowsAreFixed(t *testing.T) {
+	const user = "user@example.com"
+	t0 := time.Now()
+	for _, tier := range []struct {
+		window string
+		length time.Duration
+		fail   func(a *AuthRateLimiter, ip string, at time.Time)
+	}{
+		{"ip_username_window_duration", 10 * time.Minute, func(a *AuthRateLimiter, ip string, at time.Time) { a.updateIPUsernameFailure(ip, user, at) }},
+		{"ip_window_duration", 30 * time.Minute, func(a *AuthRateLimiter, ip string, at time.Time) { a.updateIPFailure(ip, user, at) }},
+	} {
+		t.Run(tier.window, func(t *testing.T) {
+			a, err := NewAuthRateLimiter(config.ServerAuthRateLimitConfig{
+				Enabled:                  true,
+				MaxAttemptsPerIPUsername: 3,
+				IPUsernameWindowDuration: "10m",
+				MaxAttemptsPerIP:         3,
+				IPWindowDuration:         "30m",
+			}, logging.NewTestLogger(), nil)
+			if err != nil {
+				t.Fatalf("NewAuthRateLimiter: %v", err)
+			}
+			t.Cleanup(a.Shutdown)
+			for _, tc := range []struct {
+				ip      string
+				third   time.Duration // after the first failure; the second is at length-1m
+				blocked bool
+			}{
+				{"192.0.2.1", tier.length - time.Second, true},  // one window
+				{"192.0.2.2", tier.length, true},                // exactly one window later: still the first
+				{"192.0.2.3", tier.length + time.Second, false}, // a new window
+			} {
+				for _, at := range []time.Duration{0, tier.length - time.Minute, tc.third} {
+					tier.fail(a, tc.ip, t0.Add(at))
+				}
+				if blocked := a.CanAttemptAuth(context.Background(), tc.ip, user) != nil; blocked != tc.blocked {
+					t.Errorf("failures at 0, %v and %v at a limit of 3: blocked = %v, want %v", tier.length-time.Minute, tc.third, blocked, tc.blocked)
+				}
+			}
+		})
+	}
+}

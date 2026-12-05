@@ -10,11 +10,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"mime"
 	"net"
 	net_http "net/http"
 	"net/mail"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,52 +28,146 @@ import (
 	"migadu/mizu/pkg/validation"
 
 	"github.com/emersion/go-msgauth/authres"
-	"github.com/emersion/go-smtp"
 	"github.com/migadu/emailutil"
+	"github.com/migadu/go-smtp"
 )
 
-// Session timeouts, in the order they bind.
+// Session timeouts. go-smtp v1.0.3 arms the socket's read deadline itself
+// before every read of the client's input, overwriting whatever a session
+// callback left there. So once a session opens, go-smtp enforces every bound
+// on the client: ApplyTimeouts hands it the server-wide ones and NewSession
+// the session deadline (Conn.SetSessionDeadline). With one exception: the
+// wait for the first chunk of a BDAT transfer, which go-smtp arms as it
+// starts Data and does not re-arm until bytes arrive, is bounded by the
+// socket deadline readMessageData sets (DataBlockTimeout), not by go-smtp's
+// arming (see readMessageData). Until a session opens, the AcceptLimiter
+// enforces the pre-session bound. What bounds what:
 //
-// The wait for the next command belongs to go-smtp, not to this package:
-// Server.ReadTimeout (config timeout_seconds, RFC 5321 §4.5.3.2.7 requires at
-// least 5 minutes) is re-armed before every command read and therefore
-// overrides whatever deadline a session callback left on the socket. The
-// deadlines below are what remains ours: the DATA body, which go-smtp hands to
-// Session.Data without touching the deadline, and a backstop for deployments
-// that disable go-smtp's timeouts by setting timeout_seconds to 0.
-const (
-	// SessionDeadline caps time spent without completing a transaction, and is
-	// restarted by extendSessionDeadline whenever one completes — a sender
-	// working through a queue on one connection is judged on progress, not on
-	// total connection age. It bounds a client that drips valid commands
-	// forever; a client that simply goes quiet is cut off far sooner by the
-	// per-phase budgets below.
+//   - each wait for a command line, also before the first greeting and for a
+//     TLS handshake: timeout_seconds (ReadTimeout); each reply's write too
+//     (WriteTimeout);
+//   - each wait for more of a message body, DATA or BDAT: DataBlockTimeout
+//     (DataReadTimeout; for the first BDAT chunk, readMessageData's socket
+//     deadline), whatever timeout_seconds says;
+//   - a whole DATA body, from the 354 reply, and each BDAT chunk, from its
+//     command: DataPhaseBudget (DataTimeout);
+//   - the session: the session deadline, checked on every read and before
+//     every command, including NOOP and VRFY, which go-smtp answers itself,
+//     and RSET, whose Session.Reset cannot refuse; it also bounds a BDAT
+//     transfer as a whole. It is SessionDeadline from the greeting that opens
+//     the session, restarted by each delivered message, and moved to at least
+//     DataPhaseBudget ahead by each DATA and by the first chunk of each BDAT
+//     transfer, delivered or not (ensureSessionBudget);
+//   - a socket on which no session has opened: PreSessionTimeout, enforced by
+//     the AcceptLimiter.
+//
+// A wait ends at the earliest bound that applies to it. go-smtp answers an
+// expired wait or session with 421 4.4.2 and closes the connection; the
+// pre-session bound closes the socket without a reply. A client that holds
+// its connection without delivering anything is therefore ended:
+//
+//   - if it goes quiet, by timeout_seconds, or DataBlockTimeout inside a body;
+//   - if it trickles a body, by DataPhaseBudget (DATA) or the session deadline
+//     (a BDAT transfer);
+//   - if it only sends commands that start no message body (NOOP, VRFY, RSET,
+//     MAIL, RCPT, a greeting that is refused or repeated), by
+//     PreSessionTimeout until a session opens, and by the session deadline
+//     after;
+//   - not at all if it starts message bodies that are refused or fail, one
+//     more often than every DataPhaseBudget: each moves the session deadline
+//     that far ahead. Only the rate limits at MAIL and RCPT and
+//     max_connections_per_ip bound such a client (open: A8 in
+//     docs/security-audit-todo.md).
+//
+// They are variables so that tests can shrink them, before the server starts:
+// ApplyTimeouts and NewAcceptLimiter take copies, sessions read them as they
+// go.
+var (
+	// SessionDeadline is a session's time budget from the greeting that opens
+	// it. extendSessionDeadline restarts it whenever a message is delivered,
+	// so a sender working through a queue on one connection is judged on
+	// progress, not on total connection age; a repeated greeting does not
+	// restart it (greetAgain). It ends a client whose commands start no
+	// message body; a client that simply goes quiet is cut off far sooner, by
+	// timeout_seconds. It does not end one whose message bodies are refused
+	// or fail, if it starts one more often than every DataPhaseBudget: each
+	// moves the deadline that far ahead (see "Session timeouts" above).
+	// STARTTLS keeps the connection's deadline until the greeting after it
+	// opens a new session, which starts its own (STARTTLS is offered once per
+	// connection).
 	SessionDeadline = 30 * time.Minute
 
-	// DataPhaseBudget is what ensureSessionBudget reserves when DATA starts, so
-	// receiving the body and delivering it synchronously is never handed
-	// whatever scrap of the session budget happens to remain. RFC 5321
-	// §4.5.3.2.6 allows 10 minutes for the reply to the end of a DATA transfer
-	// precisely so this work can finish before the sender gives up. It is also
-	// the ceiling on the body read: the rolling deadline below may not push
-	// past the session deadline, or a client dripping one byte at a time could
-	// hold the phase open forever.
+	// DataPhaseBudget bounds a whole DATA body, from the 354 reply, and each
+	// BDAT chunk, from its command: a client sending one byte at a time never
+	// stalls long enough for DataBlockTimeout to end it. It is also what
+	// ensureSessionBudget reserves of the session deadline when Data starts:
+	// at every DATA, and at the first chunk of a BDAT transfer, which as a
+	// whole ends at that deadline. So a body started near the deadline is not
+	// handed whatever scrap of the session budget happens to remain for
+	// receiving it and delivering it synchronously. For DATA that holds
+	// because Data runs before any of the body is read. For BDAT, go-smtp may
+	// already be waiting for the first chunk with the old deadline, and only
+	// readMessageData's socket deadline carries the reservation to that wait,
+	// if it lands after go-smtp sets the wait's deadline and before the old one
+	// passes. The two windows this leaves are in go-smtp's arming, and only
+	// cost a BDAT transfer started near the session deadline a temporary
+	// failure (see readMessageData). Data makes the reservation whatever then
+	// becomes of the message, so a client that starts one more often than every
+	// DataPhaseBudget keeps its session even if none is delivered (open: A8 in
+	// docs/security-audit-todo.md). RFC 5321 §4.5.3.2.6 allows 10 minutes for
+	// the reply to the end of a DATA transfer precisely so this work can finish
+	// before the sender gives up. A message of the default 25 MiB
+	// max_message_size has to arrive at 0.35 Mbit/s or faster.
 	DataPhaseBudget = 10 * time.Minute
 
-	// DataBlockTimeout bounds how long the client may stall *within* the
-	// message body. It is re-armed on every chunk that arrives (see
-	// rollingDeadlineReader), per RFC 5321 §4.5.3.2.6, which specifies a
-	// per-block rather than a whole-transfer budget. A single deadline over
-	// the entire body would silently turn max_message_size into a minimum
-	// bandwidth requirement (25MB in 2 minutes ≈ 1.7 Mbit/s) and cut off
-	// mobile and other slow uplinks mid-message.
+	// DataBlockTimeout bounds each wait for more of a message body, however
+	// short timeout_seconds is: a mobile client pausing mid-body must not be
+	// held to the wait between commands. RFC 5321 §4.5.3.2 times each buffer
+	// of the data transfer rather than the whole of it (3 minutes per data
+	// block on the sender's side, §4.5.3.2.5), so a slow uplink is bounded by
+	// how long it stalls, not by how long the body takes.
 	DataBlockTimeout = 3 * time.Minute
 
-	// ProcessingTimeout is the socket deadline held while a command handler
-	// runs, and IdleTimeout the one left behind for the wait that follows.
-	// Both are normally superseded by go-smtp's own deadlines; they matter
-	// when those are disabled. Setting either is also where a session's
-	// remaining SessionDeadline budget is checked (see setCommandTimeout).
+	// PreSessionTimeout bounds how long a socket the AcceptLimiter counts may
+	// stay open before a session opens on it (NewSession, at the first
+	// greeting it accepts). Before that nothing else does: without a session
+	// go-smtp answers NOOP, VRFY and RSET itself, a greeting NewSession
+	// refuses opens none, and every command re-arms timeout_seconds, so a
+	// client sending them would hold its accept slot for good, and a host with
+	// max_connections such sockets would keep every other client out. RFC
+	// 5321 §4.5.3.2.7 has a server wait at least 5 minutes for the next
+	// command, and a client's first command is its greeting: twice that leaves
+	// a client the whole wait for its greeting even after a TLS handshake that
+	// took a whole command timeout of its own. A client that goes quiet is cut
+	// off sooner, by timeout_seconds; this does not follow timeout_seconds.
+	PreSessionTimeout = 10 * time.Minute
+)
+
+// ApplyTimeouts gives srv the timeouts this package's sessions are built
+// around (see "Session timeouts" above): commandTimeout (timeout_seconds) for
+// each wait for a command line and each reply's write, DataBlockTimeout for
+// each wait for more of a message body, DataPhaseBudget for a whole DATA body
+// and each BDAT chunk. Every listener's server must be configured with it:
+// without DataReadTimeout and DataTimeout, go-smtp bounds a body by the
+// command timeout alone, re-armed before every read. The session deadline is
+// set per connection, by NewSession.
+func ApplyTimeouts(srv *smtp.Server, commandTimeout time.Duration) {
+	srv.ReadTimeout = commandTimeout
+	srv.WriteTimeout = commandTimeout
+	srv.DataReadTimeout = DataBlockTimeout
+	srv.DataTimeout = DataPhaseBudget
+}
+
+const (
+	// ProcessingTimeout is the socket deadline a command handler sets while it
+	// runs, and IdleTimeout the one it leaves for the wait that follows
+	// (setCommandTimeout). go-smtp re-arms the read deadline before every
+	// read, so what is left of either is the write deadline, and only where
+	// go-smtp has none (timeout_seconds = 0). setCommandTimeout still sets the
+	// read deadline: readMessageData needs it (see there). Setting either is
+	// also where a callback checks the session deadline (ErrSessionTimeout):
+	// go-smtp checks it before every command, so this catches a handler that
+	// runs past it.
 	ProcessingTimeout = 30 * time.Second
 	IdleTimeout       = 1 * time.Minute
 )
@@ -210,6 +302,11 @@ type Backend struct {
 // The asymmetry is deliberate: err is checked first, so an implementation that
 // signals a rejection with an error can only ever be too lenient (a 4xx), never
 // too harsh. Only return (false, nil) when the account itself is absent.
+//
+// A wrong password is still an error, but one that wraps ErrCredentialRejected:
+// the reply stays a temporary 454, and the session records the attempt as a
+// failure with the auth rate limiter. Errors that do not wrap it (backend
+// failures, denied accounts) are not counted.
 type Authenticator interface {
 	Authenticate(username, password string) (bool, error)
 	CanSendAs(authenticatedUser, fromAddress string) bool
@@ -228,21 +325,38 @@ type Authenticator interface {
 	SenderIdentity(authenticatedUser string) string
 }
 
-// EHLO/HELO is called for the HELO/EHLO command.
-// This implements the optional smtp.EHLOBackend interface
-func (be *Backend) EHLO(hostname string) error {
-	// This is called by go-smtp when EHLO is received
-	// We don't do validation here as it's done in the session
-	return nil
-}
-
-// NewSession is called when a new SMTP session is started.
-// It performs initial validation (blacklists, reverse DNS) before creating a session.
+// NewSession is called by go-smtp for a HELO/EHLO that needs a session;
+// c.Hostname() is the name the greeting proposes. A new session is created only
+// after the connection's checks (shutdown, rate limit, connection limit, DNSBL,
+// reverse DNS, reputation).
+//
+// go-smtp (github.com/migadu/go-smtp v1.0.3, Backend.NewSession) also calls it
+// for a repeated greeting, with the connection's session still installed
+// (c.Session()). Returning that session keeps it: go-smtp calls Reset instead
+// of Logout. A different session replaces it only on success, and go-smtp
+// then logs the old one out itself; an error refuses the greeting and leaves
+// the old session installed, with its transaction and its greeting. So
+// NewSession never logs out c.Session(): after a refusal, that session would
+// go on answering MAIL and RCPT with its connection slot, ActiveSessionsWg
+// slot and context already given back. A session of its own it returns, to be
+// kept (greetAgain).
+//
+// STARTTLS (and XCLIENT) logs the session out and forgets the greeting, so the
+// greeting that must follow finds no session and gets a new one. After a
+// successful AUTH, go-smtp keeps the session across greetings without calling
+// NewSession.
 func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
-	// Check if server is shutting down
+	prev := c.Session()
+
+	// Check if server is shutting down. This is the one check a repeated
+	// greeting gets; refused, it leaves the session as it was.
 	select {
 	case <-be.ShutdownChan:
-		be.Logger.Info("Server shutting down - rejecting new connection")
+		if prev != nil {
+			be.Logger.Info("Server shutting down - refusing a repeated greeting")
+		} else {
+			be.Logger.Info("Server shutting down - rejecting new connection")
+		}
 		return nil, &smtp.SMTPError{
 			Code:         421,
 			EnhancedCode: smtp.EnhancedCode{4, 3, 2},
@@ -252,24 +366,16 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 		// Continue with session creation
 	}
 
-	// If the client sends EHLO/HELO multiple times on the same connection (e.g. after
-	// STARTTLS fails or due to a misbehaving client), the go-smtp library calls NewSession
-	// again without calling Logout on the previous session first. Release the old session's
-	// connection slot now to prevent the counter from leaking.
-	if prev := c.Session(); prev != nil {
-		// We must cast to *Session to access our custom Logout method if needed,
-		// but since Session interface has Logout, we can just call it.
-		// However, we need to be careful about what Logout does.
-		// Our Logout releases the connection slot.
-		if err := prev.Logout(); err != nil {
-			be.Logger.Error("Failed to logout previous session", "error", err)
-		}
-		// Explicitly set the session to nil on the connection to prevent double-logout
-		// or other issues if go-smtp tries to use it later (though it shouldn't).
-		// Note: go-smtp doesn't expose a SetSession method on Conn interface,
-		// but we are in NewSession which is called by go-smtp, and it will overwrite
-		// the session on the connection after this function returns successfully.
+	// A repeated greeting keeps this connection's session, and with it the
+	// connection slot, the ActiveSessionsWg slot and the budgets it holds:
+	// nothing below runs again for the connection.
+	if s, ok := prev.(*Session); ok && s.conn == c {
+		s.greetAgain(c.Hostname())
+		return s, nil
 	}
+	// Any other session on the connection (this backend makes none) is
+	// replaced below. go-smtp logs it out once the replacement is installed,
+	// and keeps it untouched if the greeting is refused.
 
 	// Extract IP without port for all subsequent operations
 	remoteAddrWithPort := c.Conn().RemoteAddr().String()
@@ -294,7 +400,7 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 	sessionCreated := false
 
 	// Check rate limit (prevent rapid connection attempts)
-	// At this point, we only have IP information, so only IP-based dimensions will be checked
+	// Connect stage: charges the dimensions whose unit is "connections".
 	if be.RateLimiter != nil {
 		sessionCtx := SessionContext{
 			RemoteAddr: remoteAddr,
@@ -319,12 +425,23 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 	}
 
 	// Check connection limits (DoS protection)
-	// Use distributed tracker if available, otherwise fall back to local tracker
-	tracker := be.ConnTracker
-	if be.DistTracker != nil {
-		// Distributed tracker wraps local tracker
-		if err := be.DistTracker.TryAcquire(remoteAddr); err != nil {
-			be.Logger.Info("Rejecting connection - distributed connection limit exceeded",
+	// Use distributed tracker if available, otherwise fall back to local tracker.
+	// The slot is a lease owned by the session: Logout gives it back, and if the
+	// reaper has already taken it by then, that release is a no-op rather than a
+	// second decrement.
+	var connLease *ConnLease
+	if be.DistTracker != nil || be.ConnTracker != nil {
+		var err error
+		limitKind := "connection limit exceeded"
+		if be.DistTracker != nil {
+			// Distributed tracker wraps local tracker
+			limitKind = "distributed connection limit exceeded"
+			connLease, err = be.DistTracker.Acquire(remoteAddr)
+		} else {
+			connLease, err = be.ConnTracker.Acquire(remoteAddr)
+		}
+		if err != nil {
+			be.Logger.Info("Rejecting connection - "+limitKind,
 				"server", be.ServerConfig.Name,
 				"remote_addr", remoteAddr,
 				"error", err)
@@ -337,25 +454,7 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 		// Ensure connection is released if we fail to create session
 		defer func() {
 			if !sessionCreated {
-				be.DistTracker.Release(remoteAddr)
-			}
-		}()
-	} else if tracker != nil {
-		if err := tracker.TryAcquire(remoteAddr); err != nil {
-			be.Logger.Info("Rejecting connection - connection limit exceeded",
-				"server", be.ServerConfig.Name,
-				"remote_addr", remoteAddr,
-				"error", err)
-			return nil, &smtp.SMTPError{
-				Code:         421,
-				EnhancedCode: smtp.EnhancedCode{4, 3, 2},
-				Message:      "too many connections, please try again later",
-			}
-		}
-		// Ensure connection is released if we fail to create session
-		defer func() {
-			if !sessionCreated {
-				tracker.Release(remoteAddr)
+				connLease.Release()
 			}
 		}()
 	}
@@ -420,9 +519,9 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 	if be.DistTracker != nil {
 		activeConnections = be.DistTracker.GetTotalCount()
 		connectionsFromIP = be.DistTracker.GetCountForIP(remoteAddr)
-	} else if tracker != nil {
-		activeConnections = tracker.GetTotalCount()
-		connectionsFromIP = tracker.GetCountForIP(remoteAddr)
+	} else if be.ConnTracker != nil {
+		activeConnections = be.ConnTracker.GetTotalCount()
+		connectionsFromIP = be.ConnTracker.GetCountForIP(remoteAddr)
 	}
 
 	be.Logger.Info("Client connected",
@@ -598,17 +697,24 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 				}
 
 				// Check hostname whitelist (PTR suffix match)
-				if !isWhitelisted && ptrRecord != "" {
-					for _, whitelistHost := range be.ServerConfig.Reputation.WhitelistHosts {
-						if be.matchHostWhitelist(ptrRecord, whitelistHost) {
-							be.Logger.Info("Hostname is whitelisted - skipping reputation check",
-								"server", be.ServerConfig.Name,
-								"remote_addr", remoteAddr,
-								"remote_host", ptrRecord,
-								"whitelist_host", whitelistHost)
-							isWhitelisted = true
-							break
-						}
+				if !isWhitelisted && ptrRecord != "" && len(be.ServerConfig.Reputation.WhitelistHosts) > 0 {
+					fwdCtx, fwdCancel := context.WithTimeout(context.Background(), time.Duration(be.GlobalConfig.DNS.TimeoutSeconds)*time.Second)
+					// Cached when possible: this runs on every greeting that
+					// opens a session (a connection's first, and the one after
+					// STARTTLS) from the highest-volume (whitelisted) senders.
+					lookupHost := be.DNSResolver.LookupHost
+					if be.DNSCache != nil {
+						lookupHost = be.DNSCache.LookupHost
+					}
+					whitelistHost, ok := be.ptrWhitelisted(fwdCtx, ptrRecord, ip, be.ServerConfig.Reputation.WhitelistHosts, lookupHost)
+					fwdCancel()
+					if ok {
+						be.Logger.Info("Hostname is whitelisted - skipping reputation check",
+							"server", be.ServerConfig.Name,
+							"remote_addr", remoteAddr,
+							"remote_host", ptrRecord,
+							"whitelist_host", whitelistHost)
+						isWhitelisted = true
 					}
 				}
 
@@ -649,14 +755,30 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 		tlsState = &state
 	}
 
+	// Capture the raw connection once, here, where no go-smtp lock is held.
+	// Session callbacks use it for deadlines instead of smtp.Conn.Conn().
+	netConn := c.Conn()
+
+	// The session opens here, after every refusal above: each leaves the
+	// accept limiter's bound on a socket without a session (PreSessionTimeout)
+	// running, and this ends it. The bound may have closed the socket while
+	// the checks above waited on DNS; then no session opens. This comes before
+	// anything that uses the socket, which would fail on it.
+	if !openSessionOn(netConn) {
+		be.Logger.Info("Connection closed before its session opened",
+			"server", be.ServerConfig.Name,
+			"remote_addr", remoteAddr)
+		return nil, &smtp.SMTPError{
+			Code:         421,
+			EnhancedCode: smtp.EnhancedCode{4, 4, 2},
+			Message:      "connection timed out before the session opened",
+		}
+	}
+
 	// The session context is cancelled on Logout; the session's time budget is
 	// tracked separately by sessionDeadline, which — unlike a context deadline —
 	// can be restarted as the session makes progress.
 	ctx, cancel := context.WithCancel(context.Background())
-
-	// Capture the raw connection once, here, where no go-smtp lock is held.
-	// Session callbacks use it for deadlines instead of smtp.Conn.Conn().
-	netConn := c.Conn()
 
 	// Set initial idle timeout
 	if err := netConn.SetDeadline(time.Now().Add(IdleTimeout)); err != nil {
@@ -685,6 +807,7 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 		dnsResolver:        be.DNSResolver,
 		dnsCache:           be.DNSCache,
 		connTracker:        be.ConnTracker,
+		connLease:          connLease,
 		distTracker:        be.DistTracker,
 		rateLimiter:        be.RateLimiter,
 		metrics:            be.Metrics,
@@ -704,7 +827,9 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 		recipientValidator: be.RecipientValidator, // Recipient validator (nil if disabled)
 		spamChecker:        be.SpamChecker,        // Spam checker (nil if disabled)
 	}
-	session.sessionDeadline.Store(time.Now().Add(SessionDeadline).UnixNano())
+	// From here on go-smtp enforces the session deadline on every read and
+	// before every command (setSessionDeadlineLocked).
+	session.startSessionDeadline()
 
 	be.Logger.Info("Session created successfully",
 		"server", be.ServerConfig.Name,
@@ -773,6 +898,38 @@ func (be *Backend) matchHostWhitelist(ptrHost string, whitelistHost string) bool
 	return strings.HasSuffix(ptrHost, "."+whitelistHost)
 }
 
+// ptrWhitelisted reports whether a client's PTR name earns the reputation
+// whitelist, returning the entry it matched.
+//
+// The PTR name alone is not evidence: the owner of an IP controls its reverse
+// zone and can make it claim any name. It only counts once the name resolves
+// forward to the same address (forward-confirmed reverse DNS). The forward
+// lookup is done only for names that match the whitelist, so it costs nothing
+// for ordinary connections; a failed lookup means "not confirmed".
+func (be *Backend) ptrWhitelisted(ctx context.Context, ptrHost string, clientIP net.IP, whitelistHosts []string, lookupHost func(context.Context, string) ([]string, error)) (string, bool) {
+	matched := ""
+	for _, whitelistHost := range whitelistHosts {
+		if be.matchHostWhitelist(ptrHost, whitelistHost) {
+			matched = whitelistHost
+			break
+		}
+	}
+	if matched == "" || clientIP == nil {
+		return "", false
+	}
+
+	addrs, err := lookupHost(ctx, strings.TrimSuffix(ptrHost, "."))
+	if err != nil {
+		return "", false
+	}
+	for _, addr := range addrs {
+		if parsed := net.ParseIP(addr); parsed != nil && parsed.Equal(clientIP) {
+			return matched, true
+		}
+	}
+	return "", false
+}
+
 // Session represents an active SMTP session for an incoming email.
 // It tracks the SMTP conversation state and enforces protocol requirements.
 type Session struct {
@@ -783,7 +940,6 @@ type Session struct {
 	from           string                 // Sender's email address (MAIL FROM)
 	to             []string               // Recipient email addresses (RCPT TO)
 	remoteAddr     string                 // Remote IP:port of the client
-	mailData       bytes.Buffer           // Buffer to store the raw email body
 	serverConfig   *config.ServerConfig   // Server-specific configuration (this server instance)
 	globalConfig   *config.Config         // Global configuration (shared across servers)
 	tlsState       *tls.ConnectionState   // TLS connection state (nil if not using TLS)
@@ -793,6 +949,7 @@ type Session struct {
 	dnsResolver    *net.Resolver          // DNS resolver (custom or system default)
 	dnsCache       *dns.CachingWrapper    // Caching wrapper around dnsResolver (preferred for TXT/MX lookups)
 	connTracker    *ConnectionTracker     // Connection tracker for DoS protection
+	connLease      *ConnLease             // This session's connection slot (nil when no tracker is configured)
 	distTracker    *DistributedTracker    // Distributed connection tracker (optional, for cluster-wide limits)
 	rateLimiter    *RateLimiter           // Multi-dimensional rate limiter
 	metrics        *metrics.Metrics       // Prometheus metrics for observability
@@ -801,16 +958,21 @@ type Session struct {
 	Logger         *slog.Logger           // Structured logger for this session
 	cancel         context.CancelFunc     // Cancel function to clean up resources
 
-	// sessionDeadline caps time spent without completing a transaction, as
-	// Unix nanoseconds (zero when unset, as in bare test sessions). Unlike a
-	// context deadline it moves: extendSessionDeadline restarts it on progress
-	// and ensureSessionBudget guarantees room for work about to start. Held
-	// atomically because BDAT runs Session.Data on its own goroutine while the
-	// connection goroutine keeps handling commands.
-	sessionDeadline atomic.Int64
-	sessionsWg      *sync.WaitGroup // WaitGroup to track active sessions for graceful shutdown
-	sessionCount    *atomic.Int64   // Pointer to active session counter for observability
-	logoutOnce      sync.Once       // Ensures Logout cleanup runs exactly once
+	// sessionDeadline is the session's deadline (SessionDeadline), as Unix
+	// nanoseconds (zero when unset, as in bare test sessions). Unlike a
+	// context deadline it moves: extendSessionDeadline restarts it when a
+	// message is delivered and ensureSessionBudget guarantees room for a
+	// message body about to be read, delivered or not. go-smtp
+	// holds the copy that is enforced on the client (Conn.SetSessionDeadline):
+	// every change goes through setSessionDeadlineLocked, under
+	// sessionDeadlineMu, so the two never part. Read atomically because BDAT
+	// runs Session.Data on its own goroutine while the connection goroutine
+	// keeps handling commands.
+	sessionDeadline   atomic.Int64
+	sessionDeadlineMu sync.Mutex
+	sessionsWg        *sync.WaitGroup // WaitGroup to track active sessions for graceful shutdown
+	sessionCount      *atomic.Int64   // Pointer to active session counter for observability
+	logoutOnce        sync.Once       // Ensures Logout cleanup runs exactly once
 
 	// Authentication (for submission servers)
 	isAuthenticated   bool             // Whether user has authenticated via SMTP AUTH
@@ -873,8 +1035,36 @@ func (s *Session) serverType() string {
 	return "unknown"
 }
 
-// Helo is called for the HELO/EHLO command.
-// RFC 5321 requires this to be the first command in an SMTP session.
+// greetAgain readies s for a repeated HELO/EHLO on its connection that keeps
+// it: NewSession returns s, and go-smtp then calls Reset, which ends any
+// transaction (from, to, the per-message results, commandState back to after
+// HELO) and rotates the trace ID. Everything else NewSession set up belongs to
+// the connection or to the session's life, and stays:
+//
+//   - the peer (remoteAddr, ptr), the transport (conn, netConn, tlsState: only
+//     STARTTLS changes it, and go-smtp logs the session out there), ctx and
+//     the backend's collaborators;
+//   - connLease, the ActiveSessionsWg slot and the active-session count, one
+//     each per connection until Logout. The connect-stage rate limit is not
+//     charged again, and DNSBL, reverse DNS and reputation are not checked
+//     again: they are about the peer;
+//   - sessionDeadline and the lease's age, which the reaper holds against
+//     max_connection_duration: greeting again must not buy more time;
+//   - isAuthenticated and authenticatedUser: go-smtp calls NewSession only
+//     before AUTH.
+//
+// Only the name belongs to the greeting. Session.Mail checks and records the
+// greeting's name when the session has none, so forgetting the old one
+// subjects the new one to the checks a first greeting's name gets, at the same
+// point.
+func (s *Session) greetAgain(hostname string) {
+	s.Logger.Info("Repeated greeting - keeping the session", "hostname", hostname)
+	s.helo = ""
+}
+
+// Helo checks and records a HELO/EHLO name. go-smtp answers HELO/EHLO itself
+// and never calls it (Session.Mail checks the greeting's name at MAIL FROM);
+// only tests call it.
 func (s *Session) Helo(hostname string) error {
 	// Set timeout for this command
 	if err := s.setCommandTimeout(ProcessingTimeout); err != nil {
@@ -889,6 +1079,13 @@ func (s *Session) Helo(hostname string) error {
 			EnhancedCode: smtp.EnhancedCode{5, 5, 1},
 			Message:      "bad sequence of commands",
 		}
+	}
+
+	// Control bytes are refused on every server type and in every mode: this
+	// is not a hostname-shape rule, so the helo_validation toggle does not
+	// govern it.
+	if err := s.rejectHeloControlBytes(hostname); err != nil {
+		return err
 	}
 
 	// Validate HELO hostname for security (skip in local development mode
@@ -926,9 +1123,53 @@ func (s *Session) heloValidationEnabled() bool {
 	return !s.serverConfig.IsSubmission()
 }
 
+// rejectHeloControlBytes refuses a HELO/EHLO argument containing an ASCII
+// control character (0x00-0x1F, 0x7F). go-smtp passes the argument through
+// unfiltered, and no legitimate client sends one. It runs unconditionally -
+// unlike validateHeloHostname, which judges the hostname's shape and is off by
+// default on submission - because the name is reused downstream (rspamd
+// request header, logs, validation URLs) where such a byte does damage: it
+// used to abort the rspamd request, and the spam check fails open.
+// Bytes >= 0x80 are deliberately allowed: Windows clients send non-ASCII
+// machine names.
+func (s *Session) rejectHeloControlBytes(hostname string) error {
+	for i := 0; i < len(hostname); i++ {
+		if c := hostname[i]; c < 0x20 || c == 0x7f {
+			s.Logger.Warn("Rejecting HELO/EHLO - control character", "hostname", hostname)
+			return &smtp.SMTPError{
+				Code:         501,
+				EnhancedCode: smtp.EnhancedCode{5, 5, 2},
+				Message:      "invalid characters in HELO hostname",
+			}
+		}
+	}
+	return nil
+}
+
+// rejectEnvelopeControlBytes refuses a MAIL FROM / RCPT TO address containing
+// an ASCII control character (0x00-0x1F, 0x7F). go-smtp's address parser
+// accepts any byte, and the envelope is reused downstream - above all as HTTP
+// header values on delivery, where net/http refuses to send such a byte: the
+// message could then never be delivered, and each attempt counted against the
+// delivery circuit breaker. No valid address contains one. Bytes >= 0x80 are
+// allowed (SMTPUTF8).
+func (s *Session) rejectEnvelopeControlBytes(command, address string) error {
+	for i := 0; i < len(address); i++ {
+		if c := address[i]; c < 0x20 || c == 0x7f {
+			s.Logger.Warn("Rejecting "+command+" - control character in address", "address", address)
+			return &smtp.SMTPError{
+				Code:         553,
+				EnhancedCode: smtp.EnhancedCode{5, 1, 3},
+				Message:      "invalid characters in address",
+			}
+		}
+	}
+	return nil
+}
+
 // validateHeloHostname checks a HELO/EHLO hostname for security issues.
-// This is called both from the explicit Helo() handler and from the Mail()
-// fallback path when go-smtp handles EHLO internally.
+// Session.Mail calls it for the greeting's name at MAIL FROM (go-smtp answers
+// HELO/EHLO itself); Session.Helo, which only tests call, does too.
 func (s *Session) validateHeloHostname(hostname string) error {
 	// Reject if HELO claims to be our own hostname or a subdomain (spoofing attempt)
 	// Case-insensitive check for robustness.
@@ -1022,6 +1263,9 @@ func (s *Session) updateTLSState() {
 // depending on that keeps every session callback safe to call any accessor.
 // The captured value stays current because go-smtp builds a fresh session
 // after STARTTLS swaps the underlying connection.
+//
+// It sets the read deadline as well as the write deadline: readMessageData
+// relies on the read deadline for the first BDAT chunk (see there).
 func (s *Session) setCommandTimeout(timeout time.Duration) error {
 	// Skip timeout if no connection (e.g., in tests)
 	if s.netConn == nil {
@@ -1052,34 +1296,59 @@ func (s *Session) sessionDeadlineTime() time.Time {
 	return time.Unix(0, nanos)
 }
 
+// startSessionDeadline gives the session a whole SessionDeadline from now.
+func (s *Session) startSessionDeadline() {
+	s.sessionDeadlineMu.Lock()
+	defer s.sessionDeadlineMu.Unlock()
+	s.setSessionDeadlineLocked(time.Now().Add(SessionDeadline))
+}
+
 // extendSessionDeadline restarts the session's progress budget. Called when a
-// transaction completes, so a sender delivering a queue of messages over one
-// connection is judged on progress rather than on total connection age.
+// message is delivered (finalizeSuccessfulDelivery), so a sender delivering a
+// queue of messages over one connection is judged on progress rather than on
+// total connection age.
 func (s *Session) extendSessionDeadline() {
+	s.sessionDeadlineMu.Lock()
+	defer s.sessionDeadlineMu.Unlock()
 	if s.sessionDeadline.Load() == 0 {
-		return
+		return // no budget to restart (bare test sessions)
 	}
-	s.sessionDeadline.Store(time.Now().Add(SessionDeadline).UnixNano())
+	s.setSessionDeadlineLocked(time.Now().Add(SessionDeadline))
 }
 
 // ensureSessionBudget guarantees at least d remains before the session
 // deadline. Without it, a transaction starting near the end of the budget would
 // be handed a truncated deadline — and a message rejected with 451 after the
 // backend had already accepted it is a duplicate on the next delivery attempt,
-// not a clean failure.
+// not a clean failure. Data calls it before reading the body, so it moves the
+// deadline whether the message is then delivered or not: a client starting
+// messages that are refused or fail keeps its session this way (open: A8 in
+// docs/security-audit-todo.md).
 func (s *Session) ensureSessionBudget(d time.Duration) {
-	for {
-		current := s.sessionDeadline.Load()
-		if current == 0 {
-			return
-		}
-		minimum := time.Now().Add(d).UnixNano()
-		if current >= minimum {
-			return
-		}
-		if s.sessionDeadline.CompareAndSwap(current, minimum) {
-			return
-		}
+	s.sessionDeadlineMu.Lock()
+	defer s.sessionDeadlineMu.Unlock()
+	current := s.sessionDeadline.Load()
+	if current == 0 {
+		return // no budget (bare test sessions)
+	}
+	if minimum := time.Now().Add(d); current < minimum.UnixNano() {
+		s.setSessionDeadlineLocked(minimum)
+	}
+}
+
+// setSessionDeadlineLocked moves the session deadline to t, here and in
+// go-smtp, which is where it binds the client: go-smtp checks it on every read
+// of the client's input and before every command, including NOOP and VRFY,
+// which it answers itself, and RSET, whose Session.Reset cannot refuse, and
+// caps every wait for a message body by it. The copy here is what the
+// callbacks check and derive their contexts from (setCommandTimeout,
+// commandContext). A change made in NewSession commits with the greeting:
+// go-smtp restores the connection's deadline if NewSession refuses it. The
+// caller holds sessionDeadlineMu.
+func (s *Session) setSessionDeadlineLocked(t time.Time) {
+	s.sessionDeadline.Store(t.UnixNano())
+	if s.conn != nil { // bare test sessions have no connection
+		s.conn.SetSessionDeadline(t)
 	}
 }
 
@@ -1098,6 +1367,10 @@ func (s *Session) commandContext(ctx context.Context) (context.Context, context.
 // Mail is called for the MAIL FROM command.
 // This sets the envelope sender for the SMTP transaction.
 func (s *Session) Mail(ctx context.Context, from string, opts *smtp.MailOptions) error {
+	if err := s.rejectEnvelopeControlBytes("MAIL FROM", from); err != nil {
+		return err
+	}
+
 	// Reject null sender <> (bounce messages) to prevent backscatter
 	// Check this FIRST before any other processing for security
 	if s.serverConfig.Junk.RejectNullSender && (from == "" || from == "<>") {
@@ -1109,12 +1382,19 @@ func (s *Session) Mail(ctx context.Context, from string, opts *smtp.MailOptions)
 		}
 	}
 
-	// Handle case where go-smtp library processed EHLO internally
+	// go-smtp answers HELO/EHLO itself and never calls Session.Helo, so the
+	// greeting's name is checked and recorded here, at the first MAIL FROM
+	// after the greeting. greetAgain clears it when a repeated greeting keeps
+	// the session, so a new name is checked here too. After AUTH, go-smtp
+	// keeps the session across greetings without calling NewSession, so a
+	// name an earlier MAIL FROM recorded stays.
 	if s.conn != nil {
 		heloHostname := s.conn.Hostname()
 		if heloHostname != "" && s.helo == "" {
-			// EHLO was handled by go-smtp internally — run the same
-			// validation that the explicit Helo() path uses.
+			// The same validation as the explicit Helo() path.
+			if err := s.rejectHeloControlBytes(heloHostname); err != nil {
+				return err
+			}
 			if !s.globalConfig.Local && s.heloValidationEnabled() {
 				if err := s.validateHeloHostname(heloHostname); err != nil {
 					return err
@@ -1184,7 +1464,7 @@ func (s *Session) Mail(ctx context.Context, from string, opts *smtp.MailOptions)
 				Message:      "sender address rejected: not allowed",
 			}
 		}
-		if resolved != "" && resolved != extractEmail(from) {
+		if resolved != "" && resolved != normalizeEnvelopeSender(from) {
 			s.Logger.Info("Rewrote sender to authenticated identity",
 				"user", s.authenticatedUser,
 				"from", from,
@@ -1365,17 +1645,21 @@ func (s *Session) Mail(ctx context.Context, from string, opts *smtp.MailOptions)
 	s.from = from
 	s.commandState = stateMail
 
-	// Check rate limits now that we have FROM information
-	// This allows FROM, FROM_DOMAIN, AUTHENTICATED_USER, and IP+FROM combination checks
+	// Mail stage: charges the dimensions whose unit is "messages" (by default
+	// every one without a TO or TO_DOMAIN key, IP alone included), once per
+	// message.
 	if s.rateLimiter != nil {
 		sessionCtx := SessionContext{
 			RemoteAddr:        s.remoteAddr,
 			From:              from,
-			To:                s.to, // May be empty at this point
 			AuthenticatedUser: s.authenticatedUser,
+			Stage:             StageMail,
 		}
 		if err := s.rateLimiter.CheckRateLimit(sessionCtx); err != nil {
 			s.Logger.Warn("Rate limit exceeded for sender", "from", from, "error", err)
+			if s.metrics != nil {
+				s.metrics.SMTPMessagesRejected.WithLabelValues(s.serverName(), s.serverType(), "rate_limit").Inc()
+			}
 			return &smtp.SMTPError{
 				Code:         421,
 				EnhancedCode: smtp.EnhancedCode{4, 3, 2},
@@ -1401,6 +1685,9 @@ func (s *Session) Mail(ctx context.Context, from string, opts *smtp.MailOptions)
 // Rcpt is called for the RCPT TO command.
 // This validates and adds recipients to the envelope.
 func (s *Session) Rcpt(ctx context.Context, to string, opts *smtp.RcptOptions) error {
+	if err := s.rejectEnvelopeControlBytes("RCPT TO", to); err != nil {
+		return err
+	}
 	// Set timeout for this command
 	if err := s.setCommandTimeout(ProcessingTimeout); err != nil {
 		return err
@@ -1461,19 +1748,25 @@ func (s *Session) Rcpt(ctx context.Context, to string, opts *smtp.RcptOptions) e
 
 	s.commandState = stateRcpt
 
-	// Check rate limits now that we have TO information
-	// This allows TO, TO_DOMAIN, FROM+TO, AUTHENTICATED_USER, and other recipient-based combination checks
+	// Rcpt stage: charges the dimensions whose unit is "recipients" (by
+	// default every one with a TO or TO_DOMAIN key), once per recipient.
 	if s.rateLimiter != nil {
-		// Include the candidate recipient for rate limit evaluation.
-		// Use slices.Concat to avoid mutating s.to's underlying array.
+		// Evaluate the recipient being added, and only that one. The TO and
+		// TO_DOMAIN keys are built from SessionContext.To[0]; passing the whole
+		// recipient list keyed every RCPT on the transaction's FIRST recipient,
+		// so a throwaway address up front exempted everyone after it.
 		sessionCtx := SessionContext{
 			RemoteAddr:        s.remoteAddr,
 			From:              s.from,
-			To:                slices.Concat(s.to, []string{to}),
+			To:                []string{to},
 			AuthenticatedUser: s.authenticatedUser,
+			Stage:             StageRcpt,
 		}
 		if err := s.rateLimiter.CheckRateLimit(sessionCtx); err != nil {
 			s.Logger.Warn("Rate limit exceeded for recipient", "to", to, "error", err)
+			if s.metrics != nil {
+				s.metrics.SMTPMessagesRejected.WithLabelValues(s.serverName(), s.serverType(), "rate_limit").Inc()
+			}
 			return &smtp.SMTPError{
 				Code:         421,
 				EnhancedCode: smtp.EnhancedCode{4, 3, 2},
@@ -1483,6 +1776,7 @@ func (s *Session) Rcpt(ctx context.Context, to string, opts *smtp.RcptOptions) e
 	}
 
 	// Perform recipient validation if enabled
+	validated := false
 	if s.recipientValidator != nil && s.serverConfig.RecipientValidation.Enabled {
 		cmdCtx, cancel := s.commandContext(ctx)
 		result, err := s.recipientValidator.ValidateWithContext(cmdCtx, s.remoteAddr, s.ptr, s.helo, s.from, to)
@@ -1521,15 +1815,28 @@ func (s *Session) Rcpt(ctx context.Context, to string, opts *smtp.RcptOptions) e
 		}
 
 		s.Logger.Info("Recipient validation passed", "to", to)
+		validated = true
 
-		// Clear any stale delivery cache entry for this recipient.
-		// The delivery recipient cache (distTracker) caches 404/403 responses from
-		// the delivery endpoint. If the recipient validation endpoint just confirmed
-		// the recipient exists, any cached 404/403 is stale and must be removed to
-		// prevent deliverSynchronous() from rejecting the message based on outdated data.
+		// The delivery recipient cache (distTracker) holds addresses the
+		// delivery endpoint answered 404 for. Validation has just confirmed
+		// this one exists, so an entry for it is stale. Removing it stops
+		// this node gossiping it.
 		if s.distTracker != nil {
 			s.distTracker.ClearRecipientCache(to)
 		}
+	}
+
+	// A recipient the delivery endpoint answered 404 for within the recipient
+	// cache TTL (here or, by gossip, on another node) is refused here, for
+	// that recipient alone: the other recipients and the DATA that follows
+	// are unaffected. The cache is read nowhere else; it used to be read at
+	// delivery, where the one reply to DATA refused the message for every
+	// recipient. An address that recipient validation accepted is not looked
+	// up: validation is authoritative, and a peer that never heard of the
+	// clear above can gossip the entry straight back.
+	if !validated && s.distTracker != nil && s.distTracker.IsRecipientCached(to) {
+		s.Logger.Info("Rejecting RCPT TO - recipient not found (cached)", "to", to)
+		return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 1, 1}, Message: "Recipient not found"}
 	}
 
 	// Add recipient only after all checks pass
@@ -1547,8 +1854,10 @@ func (s *Session) Rcpt(ctx context.Context, to string, opts *smtp.RcptOptions) e
 // This is where we process the message headers and body, perform validation, and forward the email.
 func (s *Session) Data(ctx context.Context, r io.Reader) (err error) {
 	// Guarantee the full data budget before anything derives a context from the
-	// session deadline: reading the body and delivering it synchronously must
-	// not be cut short by however much of the session budget happens to remain.
+	// session deadline, and before this reads the body, whose waits go-smtp
+	// caps by that deadline (for the first BDAT chunk, see readMessageData):
+	// reading the body and delivering it synchronously must not be cut short
+	// by however much of the session budget happens to remain.
 	s.ensureSessionBudget(DataPhaseBudget)
 
 	// 1. Perform initial checks and read the message data from the client.
@@ -1556,7 +1865,6 @@ func (s *Session) Data(ctx context.Context, r io.Reader) (err error) {
 	if err != nil {
 		return err
 	}
-	defer s.mailData.Reset() // Ensure buffer is cleared after processing.
 
 	// 1b. If MAIL FROM was resolved to a different address (a master/token
 	// login that presented its own login string as the sender), bring the From
@@ -1599,8 +1907,41 @@ func (s *Session) Data(ctx context.Context, r io.Reader) (err error) {
 
 // readMessageData handles the initial checks and reads the email content from the client.
 func (s *Session) readMessageData(r io.Reader) (string, error) {
-	// Arm the first block's deadline (and check the session budget); the
-	// rolling reader below re-arms it as the body arrives.
+	// Check the session deadline, as every callback does, and set the socket's
+	// deadline to DataBlockTimeout from now: a BDAT transfer relies on that
+	// call and on that value. go-smtp runs Data for one on a goroutine of its
+	// own and reads the first chunk at once, so that read may already be
+	// waiting, with a deadline go-smtp armed from the session deadline as it
+	// stood before Data reserved DataPhaseBudget of it, and go-smtp does not
+	// re-arm it until bytes arrive. A socket deadline also applies to a read
+	// already waiting: setCommandTimeout's SetDeadline, read deadline included,
+	// gives that read the reservation, and its value is then all that bounds
+	// the read, not DataPhaseBudget or the session deadline. So it has to be
+	// DataBlockTimeout, as for every wait inside a body: a client that sends
+	// BDAT and nothing more keeps its session for as long as this value says,
+	// and one that pauses before its first chunk is cut off by it. go-smtp arms
+	// every later wait for the body itself, by DataBlockTimeout,
+	// DataPhaseBudget and the moved session deadline (ApplyTimeouts).
+	//
+	// That read gets the reservation only if this SetDeadline lands after
+	// go-smtp sets the read's deadline and before the old one passes. go-smtp
+	// arms a read in two steps (armReadDeadlineWithTimeout): it reads the
+	// session deadline under its lock and sets the socket's after unlocking. If
+	// the reservation and this SetDeadline both land between the two, go-smtp
+	// overwrites this one, and a first chunk arriving after the old session
+	// deadline gets 421 4.4.2. If the old session deadline passes before this
+	// SetDeadline lands, the read fails at it, and the client gets 421 4.4.2
+	// unless its chunk arrived first. Both windows are in go-smtp's arming.
+	// They only touch a BDAT transfer started near the session deadline (the
+	// first, less than DataBlockTimeout before it; the second, within moments
+	// of it), and the failure is temporary. A DATA body has no such wait: Data
+	// runs before any of it is read.
+	//
+	// When that read fails, go-smtp answers with its own 421 4.4.2 and closes
+	// the connection. If that happens before this call (usually, for a client
+	// that hangs up right after BDAT: the read fails without waiting, though
+	// which goroutine runs first is up to the scheduler), this call fails on
+	// the closed socket; otherwise Data sees ErrDataReset from r (below).
 	if err := s.setCommandTimeout(DataBlockTimeout); err != nil {
 		return "", err
 	}
@@ -1628,23 +1969,45 @@ func (s *Session) readMessageData(r io.Reader) (string, error) {
 	// own 552; either path yields a rejection. go-smtp discards any remaining
 	// DATA after this returns.
 	maxSize := int64(s.serverConfig.MaxMessageSize)
-	// Bound how long the client may stall mid-message rather than how long the
-	// whole body may take: every chunk that arrives pushes the deadline out by
-	// DataBlockTimeout, so a slow uplink can keep sending while a client that
-	// goes silent is still dropped. The session deadline, guaranteed a full
-	// DataPhaseBudget by Data, is the ceiling the extensions cannot push past.
-	reader := newRollingDeadlineReader(r, s.netConn, DataBlockTimeout, s.sessionDeadlineTime())
+	reader := r
 	// A non-positive limit means unlimited; only wrap with a bounded reader when
 	// a real limit is configured (otherwise LimitReader(r, 1) would truncate).
 	if maxSize > 0 {
-		reader = io.LimitReader(reader, maxSize+1)
+		reader = io.LimitReader(r, maxSize+1)
 	}
-	n, err := io.Copy(&s.mailData, reader)
+	// The buffer is local to this message. It used to live on the session,
+	// where Reset kept its capacity: one large message stayed pinned for the
+	// life of the connection.
+	var mailData bytes.Buffer
+	n, err := io.Copy(&mailData, reader)
 	if err != nil {
-		// A 552 (message exceeds MaxMessageBytes) from the underlying reader is
-		// returned as-is so the client receives the correct SMTP status.
-		s.Logger.Error("Failed to read message data", "error", err)
-		return "", err
+		// A deliberate reply from the underlying reader (552, message exceeds
+		// MaxMessageBytes) is returned as-is, and so is ErrDataReset, a BDAT
+		// transfer go-smtp ended: for instance at an RSET, at a later chunk it
+		// refused, at a chunk it could not read (answered with its own 421
+		// 4.4.2, handleBdat, before it closes the connection), or at the end
+		// of the connection between chunks (QUIT, a hang-up, a timeout). In
+		// each of these go-smtp does not use this reply.
+		var smtpErr *smtp.SMTPError
+		if errors.As(err, &smtpErr) || errors.Is(err, smtp.ErrDataReset) {
+			s.Logger.Warn("Message data not accepted", "error", err)
+			return "", err
+		}
+		// Anything else is a DATA body that could not be read to its end: a
+		// wait for it ran out (DataBlockTimeout, DataPhaseBudget or the session
+		// deadline) or the peer went away. That is temporary, and the reply
+		// must not carry the socket error. The stream position is now unknown -
+		// whatever the client sends next is body, not commands - so the
+		// connection must not be reused: go-smtp v1.0.3 writes the reply and
+		// then closes it (for a body it could not read to its end it answers
+		// an error that is not an *smtp.SMTPError with its own 421 4.4.2, not
+		// a 554). Closing the socket here would lose the reply.
+		s.Logger.Warn("Failed to read message data - the connection will be closed", "error", err)
+		return "", &smtp.SMTPError{
+			Code:         421,
+			EnhancedCode: smtp.EnhancedCode{4, 4, 2},
+			Message:      "error reading message data, closing connection",
+		}
 	}
 	if maxSize > 0 && n > maxSize {
 		s.Logger.Warn("Rejecting message - exceeds maximum size",
@@ -1662,7 +2025,7 @@ func (s *Session) readMessageData(r io.Reader) (string, error) {
 	// message using lone-LF line endings smuggle a forged header (e.g.
 	// X-Envelope-To) past stripHeader and bypass mail-loop counting. A
 	// compliant client already sends CRLF, so this is a no-op for them.
-	rawEmail := normalizeToCRLF(s.mailData.String())
+	rawEmail := normalizeToCRLF(mailData.String())
 
 	// Record message received and size in metrics
 	if s.metrics != nil {
@@ -1956,7 +2319,7 @@ func (s *Session) performPreDeliveryChecks(ctx context.Context, rawEmail string)
 
 // deliverMessage attempts to post the email to the destination endpoint.
 // It translates delivery errors into appropriate SMTP temporary or permanent failure codes.
-// It also checks the recipient cache before attempting delivery and caches 404/403 responses.
+// A 404 for a request with one recipient is cached (deliverRequest); the cache is read at RCPT TO.
 func (s *Session) deliverMessage(ctx context.Context, rawEmail string) error {
 	// Step 1: Inject Received and X-Mizu-* headers
 	// This must happen BEFORE ARC signing so the signature covers these headers
@@ -2047,47 +2410,67 @@ func (s *Session) deliverMessage(ctx context.Context, rawEmail string) error {
 	return s.deliverSynchronous(ctx, emailWithHeaders)
 }
 
-// deliverSynchronous handles synchronous delivery
+// deliverSynchronous hands the message to the delivery backend. How depends
+// on who stamps X-Envelope-To (enable_envelope_to_header):
+//
+// Mizu stamps it (default): each recipient needs its own copy, so there is one
+// request per recipient, stopping at the first failure. SMTP gives a single
+// reply to DATA, so a failure on a later recipient makes the sender retry them
+// all - a duplicate for those already delivered, unless the backend
+// deduplicates - or bounces a message some have received.
+//
+// The backend stamps it: ONE request carries every recipient (X-Mail-To,
+// comma-separated). That is all-or-nothing as far as the sender can tell; the
+// backend publishes per recipient, and a retry of a partly published request
+// publishes only what is missing. The shared body carries no X-Envelope-To.
+// A 404 or a 403 for that request is permanent only when it carried a single
+// recipient; with several it names none of them and is a temporary failure
+// (see deliverRequest).
+//
+// In both modes the recipient cache is read only at RCPT TO (Session.Rcpt),
+// where a refusal is for that recipient alone; read here, it would fail the
+// delivery for all of them.
+//
+// A sender-supplied X-Envelope-To never gets through in either mode, or it
+// would stand as the envelope recipient.
 func (s *Session) deliverSynchronous(ctx context.Context, signedEmail string) error {
-	// Per-recipient POST to Mailqueuer. Each request is atomic: one recipient,
-	// one queue message, one S3 object. On first failure, stop and return the
-	// error — the sending MTA will retry all recipients.
-	for _, recipient := range s.to {
-		if err := s.deliverToRecipient(ctx, signedEmail, recipient); err != nil {
-			return err
+	if s.serverConfig.HeaderToggles().EnvelopeTo {
+		for _, recipient := range s.to {
+			if err := s.deliverRequest(ctx, addEnvelopeToHeader(signedEmail, recipient), []string{recipient}); err != nil {
+				return err
+			}
 		}
+	} else if err := s.deliverRequest(ctx, stripHeader(signedEmail, "X-Envelope-To"), s.to); err != nil {
+		return err
 	}
 
 	s.Logger.Info("Successfully delivered message to destination", "recipients", len(s.to))
 	return nil
 }
 
-func (s *Session) deliverToRecipient(ctx context.Context, signedEmail string, recipient string) error {
-	// Check recipient cache first (if distributed tracking is enabled)
-	if s.distTracker != nil {
-		if found, isBlocked, reason := s.distTracker.IsRecipientCached(recipient); found {
-			s.Logger.Info(fmt.Sprintf("Recipient %s found in cache: %s", recipient, reason))
-			if isBlocked {
-				return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 7, 1}, Message: "Recipient blocked by destination"}
-			}
-			return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 1, 1}, Message: "Recipient not found"}
-		}
-	}
-
-	// Add the X-Envelope-To header for this specific recipient. Delivery is
-	// per-recipient, so each delivered copy carries exactly the envelope
-	// recipient it was sent for.
-	emailForRecipient := addEnvelopeToHeader(signedEmail, recipient)
-
+// deliverRequest sends one delivery request for the given recipients and maps
+// its failure to an SMTP reply. That reply answers DATA, so it stands for
+// every recipient of the message:
+//
+//   - 413 is 552 5.3.4 and 422 is ErrInvalidRecipient, whatever the request
+//     carried.
+//   - 404 and 403 are verdicts on the request, and name a recipient only when
+//     the request carried one. Then a 404 is 550 5.1.1 and is cached against
+//     that recipient (only with a distributed tracker and a recipient cache
+//     TTL; otherwise it is 451), and a 403 is 550 5.7.1, never cached. For a
+//     request with several recipients either one is 451: a permanent reply
+//     would refuse the message for recipients the backend has nothing against.
+//   - Anything else is 451, so the sender's MTA retries.
+func (s *Session) deliverRequest(ctx context.Context, email string, recipients []string) error {
 	err := poster.PostEmailToDestinationWithContext(
 		ctx,
-		emailForRecipient,
+		email,
 		s.serverConfig.Delivery.URL,
 		s.serverConfig.Delivery.AuthToken,
 		s.serverConfig.Delivery.MaxRetryAttempts,
 		s.isJunk,
 		s.from,
-		recipient,
+		strings.Join(recipients, ","), // a comma inside an address is refused at RCPT
 		s.traceID,
 		s.authenticatedUser,
 		s.circuitBreaker,
@@ -2097,7 +2480,7 @@ func (s *Session) deliverToRecipient(ctx context.Context, signedEmail string, re
 	)
 
 	if err != nil {
-		s.Logger.Error(fmt.Sprintf("Failed to deliver message for recipient %s: %v", recipient, err))
+		s.Logger.Error(fmt.Sprintf("Failed to deliver message for %v: %v", recipients, err))
 
 		var httpErr *poster.HTTPStatusError
 		if errors.As(err, &httpErr) {
@@ -2109,13 +2492,30 @@ func (s *Session) deliverToRecipient(ctx context.Context, signedEmail string, re
 				}
 			}
 
-			if httpErr.IsRecipientNotFound() && s.distTracker != nil && s.distTracker.recipientCacheTTL > 0 {
-				s.distTracker.CacheRecipientNotFound(recipient)
+			// A 404 or a 403 is a verdict on the request. It can be pinned on
+			// a recipient only when there was just one, as there always is
+			// unless enable_envelope_to_header is off. With several, the
+			// reply would refuse the message for all of them, including those
+			// the backend has nothing against: it falls through to the 451.
+			oneRecipient := len(recipients) == 1
+			if !oneRecipient && (httpErr.IsRecipientNotFound() || httpErr.IsRecipientBlocked()) {
+				s.Logger.Warn("Backend refused a request for several recipients; the verdict cannot be attributed to one of them, answering 451",
+					"status", httpErr.StatusCode,
+					"recipients", len(recipients))
+			}
+
+			// Cached, so the next RCPT TO for this address is refused there,
+			// for that recipient alone (Session.Rcpt).
+			if oneRecipient && httpErr.IsRecipientNotFound() && s.distTracker != nil && s.distTracker.recipientCacheTTL > 0 {
+				s.distTracker.CacheRecipientNotFound(recipients[0])
 				return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 1, 1}, Message: "Recipient not found"}
 			}
 
-			if httpErr.IsRecipientBlocked() && s.distTracker != nil && s.distTracker.recipientCacheTTL > 0 {
-				s.distTracker.CacheRecipientBlocked(recipient)
+			// A 403 refuses THIS delivery (a recipient blocking a sender). It
+			// is answered permanently but never cached: the next sender to
+			// the same recipient must get its own verdict. It does not depend
+			// on the recipient cache being enabled.
+			if oneRecipient && httpErr.IsRecipientBlocked() {
 				return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 7, 1}, Message: "Recipient blocked by destination"}
 			}
 
@@ -2131,8 +2531,10 @@ func (s *Session) deliverToRecipient(ctx context.Context, signedEmail string, re
 
 		// Any other delivery failure is treated as temporary so the sender's MTA
 		// retries rather than bouncing the message (zero message loss). Deliberate
-		// backend rejections handled above remain permanent: 413 and 422 always,
-		// 404 and 403 only with a distributed tracker and a recipient cache TTL.
+		// backend rejections handled above remain permanent: 413 and 422 always;
+		// for a request with one recipient, 403 always and 404 only with a
+		// distributed tracker and a recipient cache TTL. A 404 or 403 for a
+		// request with several recipients ends up here.
 		return &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 4, 0}, Message: "Temporary failure, please try again later"}
 	}
 
@@ -2307,48 +2709,6 @@ func (s *Session) validateHeaders(rawEmail string) error {
 	return nil
 }
 
-// headerAddressParser parses address headers for authorization only. The
-// display name is discarded, so encoded words in any charset are passed through
-// undecoded: net/mail's default decoder knows only UTF-8, US-ASCII and
-// ISO-8859-1 and fails the whole header on anything else, which would reject
-// ordinary mail from clients that encode names in windows-1252 or iso-8859-2.
-var headerAddressParser = mail.AddressParser{WordDecoder: &mime.WordDecoder{
-	CharsetReader: func(_ string, input io.Reader) (io.Reader, error) { return input, nil },
-}}
-
-// parseHeaderAddresses returns the addresses of an address header, for
-// authorization. A header that is valid RFC 5322 is taken as is. One whose
-// display name holds specials left unquoted — "Alfred @ Wear Zoor <a@b>",
-// "Zoor, Alfred <a@b>" — is parsed again from its first '<' with the name
-// dropped: clients that build the header by hand send these, receivers take the
-// angle-addr, and nothing here refused them before the header check existed.
-// Only the address is authorized, so the name's syntax is not our concern.
-//
-// Except where the name could itself be read as an address. A lenient receiver
-// may take "ceo@big.example, Bob, Smith <bob@example.com>" as two senders, one
-// of them unauthorized — the strict path refuses that list, and the fallback
-// must not wave it through. A name holding a token with text on both sides of
-// an '@' therefore stays malformed, and the client has to quote it.
-func parseHeaderAddresses(value string) ([]*mail.Address, error) {
-	addrs, err := headerAddressParser.ParseList(value)
-	if err == nil {
-		return addrs, nil
-	}
-	open := strings.IndexByte(value, '<')
-	if open <= 0 || strings.IndexByte(value[:open], '>') >= 0 {
-		return nil, err
-	}
-	for _, word := range strings.Fields(value[:open]) {
-		if at := strings.IndexByte(word, '@'); at > 0 && at < len(word)-1 {
-			return nil, err
-		}
-	}
-	if addrs, retryErr := headerAddressParser.ParseList(value[open:]); retryErr == nil {
-		return addrs, nil
-	}
-	return nil, err
-}
-
 // authorizeHeaderSenders enforces that every address in the From (and Sender)
 // header is one the authenticated user may send as. MAIL FROM is checked
 // against allowed_from at the MAIL command, but the header is what recipients
@@ -2362,9 +2722,11 @@ func parseHeaderAddresses(value string) ([]*mail.Address, error) {
 // recipient's client may display.
 //
 // The two kinds of refusal get different replies. An unauthorized address is
-// 5.7.1. A header that does not parse even leniently (parseHeaderAddresses) is
-// 5.6.0 with a message naming the header: it is a client bug, and "not allowed"
-// would send the user chasing a permission problem they do not have.
+// 5.7.1. A header that does not parse even leniently
+// (validation.ParseHeaderAddresses; DMARC uses the same parser with a stricter
+// name rule, parseFromForDMARC) is 5.6.0 with a message naming the header: it
+// is a client bug, and "not allowed" would send the user chasing a permission
+// problem they do not have.
 func (s *Session) authorizeHeaderSenders(headers mail.Header) error {
 	if !s.isAuthenticated || s.authenticator == nil {
 		return nil
@@ -2398,7 +2760,7 @@ func (s *Session) authorizeHeaderSenders(headers mail.Header) error {
 		if len(values) == 0 {
 			continue
 		}
-		addrs, err := parseHeaderAddresses(values[0])
+		addrs, err := validation.ParseHeaderAddresses(values[0])
 		if err != nil || len(addrs) == 0 {
 			return reject("unparseable "+name+" header", name, malformed("malformed "+name+
 				" header: not a valid address; a display name holding specials or an @ must be quoted"),
@@ -2434,7 +2796,6 @@ func (s *Session) Reset() {
 	s.from = ""
 	s.senderIdentity = ""
 	s.to = make([]string, 0)
-	s.mailData.Reset()
 	s.commandState = stateHelo // After reset, we're back to post-HELO state
 	s.isJunk = false
 	s.junkReasons = nil
@@ -2453,13 +2814,15 @@ func (s *Session) Reset() {
 	}
 }
 
-// Logout is called when the session ends.
-// It is idempotent: calling it more than once is safe and only the first call
-// performs cleanup. This is important because NewSession may call prev.Logout()
-// when a client re-issues EHLO, and go-smtp may also call Logout when the
-// connection closes. Without idempotency the second call would double-release
-// the connection tracker slot (leaking negative counts) and call
-// sessionsWg.Done() twice (causing a panic).
+// Logout is called when the session ends. go-smtp calls it once for each
+// session it installed - at QUIT or when the connection closes, at STARTTLS or
+// XCLIENT, or when a repeated greeting replaces the session (not when the
+// greeting keeps it, as NewSession arranges: greetAgain) - and once for a
+// session NewSession returned after the connection was already closed, which
+// it could not install. Nothing in Mizu calls it. It gives back the connection slot, the ActiveSessionsWg slot and
+// the active-session count, and cancels the session context.
+// It is idempotent: only the first call performs cleanup, so a second call can
+// never release the slot again or call sessionsWg.Done() twice (a panic).
 func (s *Session) Logout() error {
 	s.logoutOnce.Do(func() {
 		// Ensure connection is always released even if something panics.
@@ -2472,11 +2835,9 @@ func (s *Session) Logout() error {
 
 			// Release connection slot for DoS protection.
 			// Prefer distributed tracker for cluster-wide coordination.
-			if s.distTracker != nil {
-				s.distTracker.Release(s.remoteAddr)
-			} else if s.connTracker != nil {
-				s.connTracker.Release(s.remoteAddr)
-			}
+			// The lease, not the address, identifies the slot: if the
+			// reaper already took it, this is a no-op.
+			s.connLease.Release()
 
 			// Signal that this session has completed (for graceful shutdown).
 			if s.sessionsWg != nil {

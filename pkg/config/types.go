@@ -61,19 +61,30 @@ type ServerConfig struct {
 	TLS ServerTLSConfig `toml:"tls"` // TLS configuration (if section present, TLS is enabled)
 
 	// === Timeouts ===
-	// TimeoutSeconds is how long the server waits for the next command from
-	// the client (and for a response write to drain). RFC 5321 §4.5.3.2.7
-	// sets the floor at 5 minutes, which is also Postfix's smtpd_timeout
-	// default; anything shorter disconnects legitimate clients that pause
-	// between commands — a desktop MUA doing a slow reverse-DNS lookup of its
-	// own LAN address before EHLO, a laggy mobile uplink, an on-access virus
-	// scanner. Such a client sees the connection drop right after the banner
-	// or mid-conversation and cannot distinguish it from a network fault.
+	// TimeoutSeconds is how long the server waits for each command from the
+	// client, including the first one after the banner and a TLS handshake
+	// (go-smtp's ReadTimeout), and for each reply to drain (WriteTimeout).
+	// RFC 5321 §4.5.3.2.7 sets the floor at 5 minutes, which is also Postfix's
+	// smtpd_timeout default; anything shorter disconnects legitimate clients
+	// that pause between commands — a desktop MUA doing a slow reverse-DNS
+	// lookup of its own LAN address before EHLO, a laggy mobile uplink, an
+	// on-access virus scanner. Such a client sees the connection drop right
+	// after the banner or mid-conversation and cannot distinguish it from a
+	// network fault. It does not apply inside a message body: each wait there
+	// is bounded by smtp.DataBlockTimeout and a whole DATA body by
+	// smtp.DataPhaseBudget.
 	//
 	// A short value buys almost no DoS protection: an attacker holding a slot
-	// only has to trickle one command per interval to stay under it, and total
-	// connection lifetime is bounded independently by smtp.SessionDeadline.
-	// Cap concurrency with limits.max_connections / max_connections_per_ip
+	// only has to send one command per interval to stay under it. A
+	// connection whose commands start no message body (NOOP, VRFY, RSET, MAIL,
+	// RCPT) is ended by smtp.PreSessionTimeout until a greeting opens a
+	// session, and after that by the session deadline (smtp.SessionDeadline,
+	// restarted by each delivered message). That deadline does not end one
+	// that starts message bodies which are refused or fail, one more often
+	// than every smtp.DataPhaseBudget: each moves it that far ahead, delivered
+	// or not. Only the rate limits at MAIL and RCPT and max_connections_per_ip
+	// bound such a client (open: A8 in docs/security-audit-todo.md). Cap
+	// concurrency with limits.max_connections / max_connections_per_ip
 	// instead.
 	TimeoutSeconds         int `toml:"timeout_seconds"`          // SMTP command timeout (overrides default)
 	ShutdownTimeoutSeconds int `toml:"shutdown_timeout_seconds"` // Graceful shutdown timeout (overrides default)
@@ -102,6 +113,21 @@ type ServerConfig struct {
 	EnableTraceIDHeader     *bool `toml:"enable_trace_id_header"`     // X-Mizu-Trace-ID (default: true)
 	EnableAuthResultsHeader *bool `toml:"enable_auth_results_header"` // X-Mizu-Authentication-Results (default: true)
 	EnableJunkHeader        *bool `toml:"enable_junk_header"`         // X-Mizu-Junk (default: true). Governs only this header: junk.apply_action adds its own junk marker (e.g. X-Spam) independently
+
+	// EnableEnvelopeToHeader decides who stamps X-Envelope-To, and with it the
+	// shape of the delivery (default: true).
+	//
+	//   true:  Mizu stamps it. That needs a copy of the message per
+	//          recipient, so delivery is one POST per recipient. Works with
+	//          any backend.
+	//   false: the backend stamps it. The message is handed over in ONE POST
+	//          with every recipient in X-Mail-To (comma-separated), which is
+	//          all-or-nothing as far as the sending MTA can tell. Only for a
+	//          backend that splits X-Mail-To and adds the header itself
+	//          (mailqueuer does).
+	//
+	// A sender-supplied X-Envelope-To is stripped either way.
+	EnableEnvelopeToHeader *bool `toml:"enable_envelope_to_header"`
 
 	// === Privacy ===
 	// StripClientIdentity omits the "from <HELO> (<client IP>)" clause from the
@@ -152,6 +178,7 @@ type HeaderToggles struct {
 	TraceID     bool // X-Mizu-Trace-ID
 	AuthResults bool // X-Mizu-Authentication-Results
 	Junk        bool // X-Mizu-Junk
+	EnvelopeTo  bool // X-Envelope-To, and one POST per recipient (see ServerConfig.EnableEnvelopeToHeader)
 }
 
 // HeaderToggles resolves the per-header enable flags (nil = true).
@@ -160,6 +187,7 @@ func (s *ServerConfig) HeaderToggles() HeaderToggles {
 		TraceID:     s.EnableTraceIDHeader == nil || *s.EnableTraceIDHeader,
 		AuthResults: s.EnableAuthResultsHeader == nil || *s.EnableAuthResultsHeader,
 		Junk:        s.EnableJunkHeader == nil || *s.EnableJunkHeader,
+		EnvelopeTo:  s.EnableEnvelopeToHeader == nil || *s.EnableEnvelopeToHeader,
 	}
 }
 
@@ -173,7 +201,6 @@ type ServerLimitsConfig struct {
 
 // ServerValidationConfig holds message validation settings (applies to both relay and submission)
 type ServerValidationConfig struct {
-	AllowNullSender      bool   `toml:"allow_null_sender"`      // Allow bounce messages with null sender (<>) - typically true for relay, false for submission
 	MissingHeadersAction string `toml:"missing_headers_action"` // Action for missing Message-ID/Date headers: "reject", "fix", "none" (default: "reject" for submission, "fix" for relay)
 	LoopDetection        *bool  `toml:"loop_detection"`         // Enable mail loop detection by checking Received headers (default: true, set to false to disable)
 	MaxHops              int    `toml:"max_hops"`               // Maximum number of hops (Received headers) before rejecting (default: 30, RFC 5321 recommends 100)
@@ -227,13 +254,13 @@ type ServerAuthRateLimitConfig struct {
 	// Protects shared IPs (corporate gateways) by blocking specific user+IP combinations
 	MaxAttemptsPerIPUsername int    `toml:"max_attempts_per_ip_username"` // Failures before blocking (default: 5)
 	IPUsernameBlockDuration  string `toml:"ip_username_block_duration"`   // Block duration (default: "15m")
-	IPUsernameWindowDuration string `toml:"ip_username_window_duration"`  // Sliding window for counting failures (default: "10m")
+	IPUsernameWindowDuration string `toml:"ip_username_window_duration"`  // Fixed window for counting failures: a failure more than this long after the window's first one starts a new window (default: "10m")
 
 	// TIER 2: Slow IP-Only Blocking
 	// Catches distributed attacks trying many usernames from same IP
 	MaxAttemptsPerIP int    `toml:"max_attempts_per_ip"` // Failures before blocking entire IP (default: 50)
 	IPBlockDuration  string `toml:"ip_block_duration"`   // Block duration (default: "30m")
-	IPWindowDuration string `toml:"ip_window_duration"`  // Sliding window for counting failures (default: "30m")
+	IPWindowDuration string `toml:"ip_window_duration"`  // Fixed window for counting failures, as ip_username_window_duration (default: "30m")
 
 	// TIER 3: Subnet Blocking
 	// Catches attackers rotating through sibling IPs (one failure per address,
@@ -274,10 +301,13 @@ type ServerAuthRateLimitConfig struct {
 	MaxSubnetEntries     int `toml:"max_subnet_entries"`      // Max subnet tracking entries (default: 10000, 0 = unlimited)
 
 	// CLUSTER SYNCHRONIZATION
-	// Syncs auth failures and blocks across cluster via gossip
-	ClusterSyncEnabled bool `toml:"cluster_sync_enabled"` // Enable cluster-wide sync (default: true when cluster enabled)
-	SyncBlocks         bool `toml:"sync_blocks"`          // Sync IP blocks across cluster (default: true)
-	SyncFailureCounts  bool `toml:"sync_failure_counts"`  // Sync progressive delay counts across cluster (default: true)
+	// Syncs auth failures and blocks across cluster via gossip. Off unless set
+	// (no default is applied), and only with cluster.enabled: each failed AUTH
+	// gossips about two events, so it stays opt-in. The generated example sets
+	// all three.
+	ClusterSyncEnabled bool `toml:"cluster_sync_enabled"` // Enable cluster-wide sync (default: false; needs cluster.enabled)
+	SyncBlocks         bool `toml:"sync_blocks"`          // Sync IP and subnet blocks across cluster (default: false; needs cluster_sync_enabled)
+	SyncFailureCounts  bool `toml:"sync_failure_counts"`  // Sync progressive delay counts across cluster (default: false; needs cluster_sync_enabled)
 }
 
 // ServerAuthCacheConfig holds authentication caching configuration
@@ -495,8 +525,8 @@ func (s *ServerConfig) ApplyDefaults(defaults DefaultsConfig) {
 		s.LegacyAuthCap = &trueVal
 	}
 
-	// X-Mizu-* header toggles default to true (pointers detect unset)
-	for _, p := range []**bool{&s.EnableTraceIDHeader, &s.EnableAuthResultsHeader, &s.EnableJunkHeader} {
+	// Header toggles default to true (pointers detect unset)
+	for _, p := range []**bool{&s.EnableTraceIDHeader, &s.EnableAuthResultsHeader, &s.EnableJunkHeader, &s.EnableEnvelopeToHeader} {
 		if *p == nil {
 			trueVal := true
 			*p = &trueVal
@@ -533,16 +563,25 @@ func (s *ServerConfig) ApplyDefaults(defaults DefaultsConfig) {
 
 // RateLimitConfig holds rate limiting configuration
 type RateLimitConfig struct {
-	Enabled               bool `toml:"enabled"`                 // Enable rate limiting (default: true)
+	Enabled               bool `toml:"enabled"`                 // Enable rate limiting (default: false)
 	GossipEnabled         bool `toml:"gossip_enabled"`          // Share rate limit state across cluster via gossip (default: false)
 	GossipIntervalSeconds int  `toml:"gossip_interval_seconds"` // How often to gossip rate limit data in seconds (default: 5)
-	// Whitelist entries below are exempt from ALL rate limit dimensions. Each
-	// kind accepts an inline array and/or an external file (one entry per line,
+	// Whitelisted IPs are exempt from ALL rate limit dimensions. Whitelisted
+	// sender domains/addresses are matched against MAIL FROM, so they never
+	// lift a "connections" dimension (charged at the greeting, before MAIL
+	// FROM). On an authenticated session, where MAIL FROM has passed
+	// allowed_from, a match lifts every other dimension. Unauthenticated, MAIL
+	// FROM is unverified: a match lifts only the dimensions keyed on the
+	// sender alone (every key FROM or FROM_DOMAIN). One that also has an IP,
+	// TO or TO_DOMAIN key, such as keys = ["IP", "FROM"] or ["FROM", "TO"], is
+	// not lifted: it limits what one host sends, or one recipient receives, as
+	// that sender, and an unverified MAIL FROM vouches for neither. Each kind
+	// accepts an inline array and/or an external file (one entry per line,
 	// blank lines and '#' comments ignored); the effective set is the union of
 	// both. Files are re-read automatically when they change on disk.
 	WhitelistedIPs                 []string             `toml:"whitelisted_ips"`                   // IPs/CIDRs exempt from all rate limits (e.g., ["1.2.3.4", "10.0.0.0/8"])
-	WhitelistedDomains             []string             `toml:"whitelisted_domains"`               // Sender domains exempt from all rate limits (e.g., ["example.com", "trusted.org"])
-	WhitelistedSenders             []string             `toml:"whitelisted_senders"`               // Sender addresses exempt from all rate limits (e.g., ["admin@example.com"])
+	WhitelistedDomains             []string             `toml:"whitelisted_domains"`               // Sender domains exempt from limits keyed on the sender alone (FROM / FROM_DOMAIN), and when authenticated from all but "connections" ones (e.g., ["example.com", "trusted.org"])
+	WhitelistedSenders             []string             `toml:"whitelisted_senders"`               // Sender addresses, exempt like whitelisted_domains (e.g., ["admin@example.com"])
 	WhitelistedIPsFile             string               `toml:"whitelisted_ips_file"`              // Optional file of IPs/CIDRs, merged with whitelisted_ips and hot-reloaded
 	WhitelistedDomainsFile         string               `toml:"whitelisted_domains_file"`          // Optional file of sender domains, merged with whitelisted_domains and hot-reloaded
 	WhitelistedSendersFile         string               `toml:"whitelisted_senders_file"`          // Optional file of sender addresses, merged with whitelisted_senders and hot-reloaded
@@ -552,10 +591,71 @@ type RateLimitConfig struct {
 
 // RateLimitDimension defines a single rate limit dimension with configurable key combination
 type RateLimitDimension struct {
-	Name          string   `toml:"name"`           // Human-readable name for this dimension
-	Keys          []string `toml:"keys"`           // Dimension keys to combine (IP, FROM, FROM_DOMAIN, TO, TO_DOMAIN)
-	Limit         int      `toml:"limit"`          // Max connections/emails per window (0 = unlimited)
-	WindowSeconds int      `toml:"window_seconds"` // Time window for rate limiting in seconds (default: 60)
+	Name          string   `toml:"name"`           // Human-readable name for this dimension, unique (case-insensitive): its counts are kept under it
+	Keys          []string `toml:"keys"`           // Dimension keys to combine (IP, FROM, FROM_DOMAIN, TO, TO_DOMAIN, AUTHENTICATED_USER)
+	Limit         int      `toml:"limit"`          // Max units (see Unit) per window (0 = unlimited)
+	WindowSeconds int      `toml:"window_seconds"` // Time window for rate limiting in seconds (0 or omitted = 60, see EffectiveWindowSeconds)
+	// Unit is what one charge against Limit counts: "connections",
+	// "messages" or "recipients" (case-insensitive; see the RateLimitUnit
+	// constants). Omitted, it is "recipients" when a key is TO or TO_DOMAIN
+	// and "messages" otherwise (EffectiveUnit).
+	Unit string `toml:"unit"`
+}
+
+// What a rate-limit dimension counts, and so the SMTP stage it is checked and
+// charged at. A key that is not known yet at that stage would leave the
+// dimension without a key there, so validation refuses it.
+const (
+	// RateLimitUnitConnections counts sessions, charged when a greeting opens
+	// one. Only the peer address is known then: keys must all be IP.
+	RateLimitUnitConnections = "connections"
+	// RateLimitUnitMessages counts mail transactions, charged at MAIL FROM.
+	// The recipient is not known yet: no TO or TO_DOMAIN key.
+	RateLimitUnitMessages = "messages"
+	// RateLimitUnitRecipients counts recipients, charged at each RCPT TO.
+	// Every key is known by then.
+	RateLimitUnitRecipients = "recipients"
+)
+
+// EffectiveUnit returns what the dimension's limit counts: Unit lower-cased,
+// or, when Unit is empty, "recipients" if a key is TO or TO_DOMAIN (those are
+// only known per RCPT) and "messages" otherwise. An IP-only dimension
+// therefore counts messages unless it says unit = "connections". This is the
+// one place the default is decided.
+func (d RateLimitDimension) EffectiveUnit() string {
+	if d.Unit != "" {
+		return strings.ToLower(d.Unit)
+	}
+	if d.hasRecipientKey() {
+		return RateLimitUnitRecipients
+	}
+	return RateLimitUnitMessages
+}
+
+// DefaultRateLimitWindowSeconds is the window of a rate-limit dimension that
+// leaves window_seconds out (or sets it to 0).
+const DefaultRateLimitWindowSeconds = 60
+
+// EffectiveWindowSeconds returns the dimension's window in seconds:
+// WindowSeconds, or DefaultRateLimitWindowSeconds when it is not positive. A
+// zero window would restart at every check, so the dimension would never limit
+// anything; validation refuses a negative one.
+func (d RateLimitDimension) EffectiveWindowSeconds() int {
+	if d.WindowSeconds <= 0 {
+		return DefaultRateLimitWindowSeconds
+	}
+	return d.WindowSeconds
+}
+
+// hasRecipientKey reports whether any key is TO or TO_DOMAIN.
+func (d RateLimitDimension) hasRecipientKey() bool {
+	for _, key := range d.Keys {
+		switch strings.ToUpper(key) {
+		case "TO", "TO_DOMAIN":
+			return true
+		}
+	}
+	return false
 }
 
 // DNSConfig holds DNS resolver configuration (global for all DNS operations)
@@ -613,7 +713,7 @@ type DistributedLimitsConfig struct {
 	GlobalMaxPerIP           int  `toml:"global_max_per_ip"`           // Global max connections per IP across cluster (0 = use local limit only)
 	GossipIntervalSeconds    int  `toml:"gossip_interval_seconds"`     // How often to broadcast in seconds (default: 5)
 	S3SyncIntervalSeconds    int  `toml:"s3_sync_interval_seconds"`    // How often to sync with S3 in seconds (default: 30)
-	RecipientCacheTTLSeconds int  `toml:"recipient_cache_ttl_seconds"` // How long to cache recipient validation results in seconds (default: 900 = 15m)
+	RecipientCacheTTLSeconds int  `toml:"recipient_cache_ttl_seconds"` // How long a delivery 404 is cached against its recipient in seconds; required (>= 60) when distributed is enabled, no default (the example config uses 900 = 15m)
 }
 
 // StorageConfig holds configuration for object storage (S3 or filesystem)

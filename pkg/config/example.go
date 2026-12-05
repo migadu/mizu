@@ -48,6 +48,7 @@ func exampleServer() ServerConfig {
 		EnableTraceIDHeader:     &t,
 		EnableAuthResultsHeader: &t,
 		EnableJunkHeader:        &t,
+		EnableEnvelopeToHeader:  &t, // false: one POST per message, the backend stamps X-Envelope-To
 
 		// Per-type default: true on submission, false on relay.
 		StripClientIdentity: &f,
@@ -62,7 +63,6 @@ func exampleServer() ServerConfig {
 		DMARCQuarantineAction: "junk",
 
 		Validation: ServerValidationConfig{
-			AllowNullSender:      true,
 			MissingHeadersAction: "fix", // submission default: "reject"
 			LoopDetection:        &t,
 			MaxHops:              30,
@@ -170,7 +170,12 @@ func exampleServer() ServerConfig {
 			WhitelistedSendersFile:         "",
 			WhitelistReloadIntervalSeconds: 10,
 			Dimensions: []RateLimitDimension{
-				{Name: "per-ip", Keys: []string{"IP"}, Limit: 100, WindowSeconds: 60},
+				// unit: "connections", "messages" or "recipients". Omitted, it
+				// is "recipients" for TO / TO_DOMAIN keys, "messages" otherwise.
+				// A messages limit does not throttle connections: that, refused
+				// at EHLO before the DNSBL, rDNS and MAIL FROM lookups, is a
+				// second IP dimension with unit "connections" and its own name.
+				{Name: "per-ip", Keys: []string{"IP"}, Limit: 100, WindowSeconds: 60, Unit: RateLimitUnitMessages},
 			},
 		},
 

@@ -40,7 +40,7 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	gosmtp "github.com/emersion/go-smtp"
+	gosmtp "github.com/migadu/go-smtp"
 	proxyproto "github.com/pires/go-proxyproto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
@@ -233,7 +233,7 @@ func main() {
 
 	// Initialize and start health check server (before starting SMTP servers)
 	// Note: Connection trackers are registered later via AddChecker after server backends are created
-	healthServer := startHealthServer(cfg, logger, statsManager, nil, nil, s3Client)
+	healthServer := startHealthServer(cfg, logger, statsManager, s3Client)
 
 	// Surface cluster leadership in the health endpoint (and `mizu-admin health`).
 	if clusterMgr != nil && healthServer != nil {
@@ -335,6 +335,7 @@ func main() {
 			if backend.DistTracker != nil {
 				backend.DistTracker.SetName("distributed_connections:" + serverCfg.Name)
 				healthServer.AddChecker(backend.DistTracker)
+				healthServer.AddCacheFlusher(backend.DistTracker)
 			} else if backend.ConnTracker != nil {
 				backend.ConnTracker.SetName("connection_tracker:" + serverCfg.Name)
 				healthServer.AddChecker(backend.ConnTracker)
@@ -368,6 +369,14 @@ func main() {
 		concurrency.SafeGoWithWg(logger, fmt.Sprintf("smtp-server-%s", srvCfg.Name), &serverWg, func() {
 			runSMTPServerInstance(srvCtx, srvCfg, be, tlsConfig, logger, started)
 		})
+	}
+
+	// Every server has registered its cluster handlers and state delegates
+	// (createServerBackend). The cluster joined its peers before any of them
+	// existed; from here on, gossip for a [[server]] name nothing here handles
+	// is a mismatch between nodes, and is warned about.
+	if clusterMgr != nil {
+		clusterMgr.ServersRegistered()
 	}
 
 	// Wait briefly for servers to start listening
@@ -730,7 +739,7 @@ func initCluster(cfg *config.Config, logger *slog.Logger) (*cluster.Cluster, err
 }
 
 // startHealthServer initializes and starts the health check server.
-func startHealthServer(cfg *config.Config, logger *slog.Logger, statsManager *stats.Manager, connTracker *smtp.ConnectionTracker, distTracker *smtp.DistributedTracker, s3Client *s3.Client) *health.Server {
+func startHealthServer(cfg *config.Config, logger *slog.Logger, statsManager *stats.Manager, s3Client *s3.Client) *health.Server {
 	if !cfg.Health.Enabled {
 		return nil
 	}
@@ -738,11 +747,6 @@ func startHealthServer(cfg *config.Config, logger *slog.Logger, statsManager *st
 	var checkers []health.Checker
 	if statsManager != nil {
 		checkers = append(checkers, statsManager)
-	}
-	if distTracker != nil {
-		checkers = append(checkers, distTracker)
-	} else if connTracker != nil {
-		checkers = append(checkers, connTracker)
 	}
 	if s3Client != nil {
 		checkers = append(checkers, health.NewCheckS3Connection(s3Client, cfg.Storage.S3Bucket))
@@ -803,18 +807,22 @@ func startHealthServer(cfg *config.Config, logger *slog.Logger, statsManager *st
 			healthServer.SetBasicAuth(cfg.Health.Username, cfg.Health.Password)
 		}
 		logger.Info("Health endpoint enabled", "listen_addr", cfg.Health.ListenAddr, "auth_enabled", cfg.Health.Username != "")
+		if cfg.Health.Username == "" {
+			// Deliberately not a startup failure. But this listener also serves
+			// the admin API (unblock-ip, flush-cache, renew-cert, stats), so say
+			// loudly what anyone who can reach it can do. renew-cert places real
+			// ACME orders on the leader (both key types unless one is named),
+			// and each order spends Let's Encrypt's duplicate-certificate limit.
+			logger.Warn("Health/admin API has NO authentication (health.username is empty) - anyone who can reach this address can lift IP and subnet blocks, flush the recipient cache, order new Let's Encrypt certificates (on the cluster leader, or on a node without a cluster; every order counts against the CA's weekly duplicate-certificate limit) and read health and stats; restrict it with a firewall or set health.username and health.password",
+				"listen_addr", cfg.Health.ListenAddr)
+		}
 	}
 
 	// Set stats provider
 	healthServer.SetStatsProvider(statsManager)
 
 	// Set IP unblocker for /api/unblock-ip endpoint
-	healthServer.SetIPUnblocker(statsManager)
-
-	// Set cache flusher (if distributed tracker exists)
-	if distTracker != nil {
-		healthServer.SetCacheFlusher(distTracker)
-	}
+	healthServer.AddIPUnblocker(statsManager)
 
 	healthServer.Start()
 	return healthServer
@@ -979,7 +987,7 @@ func createServerBackend(
 			connectionsPrefix,
 			smtp.DistributedConfig{
 				Hostname:          nodeName,
-				Cluster:           clusterMgr,
+				Cluster:           clusterMgr.Scoped(serverCfg.Name),
 				GossipInterval:    time.Duration(serverCfg.Distributed.GossipIntervalSeconds) * time.Second,
 				S3SyncInterval:    time.Duration(serverCfg.Distributed.S3SyncIntervalSeconds) * time.Second,
 				GlobalMaxPerIP:    serverCfg.Distributed.GlobalMaxPerIP,
@@ -1000,7 +1008,14 @@ func createServerBackend(
 			os.Exit(1)
 		}
 
-		rateLimiter = smtp.NewRateLimiter(serverCfg.RateLimit, clusterMgr, serverLogger)
+		// Gossip is scoped to this server so that two servers on one node do
+		// not receive each other's windows. A nil cluster must stay a nil
+		// interface, not a typed nil pointer inside one.
+		var rateLimitCluster smtp.RateLimiterCluster
+		if clusterMgr != nil {
+			rateLimitCluster = clusterMgr.Scoped(serverCfg.Name)
+		}
+		rateLimiter = smtp.NewRateLimiter(serverCfg.RateLimit, rateLimitCluster, serverLogger)
 		serverLogger.Info("Rate limiting enabled",
 			"dimensions", len(serverCfg.RateLimit.Dimensions),
 			"gossip_enabled", serverCfg.RateLimit.GossipEnabled)
@@ -1073,11 +1088,12 @@ func createServerBackend(
 
 			// Set up cluster sync if cluster is enabled and sync is configured
 			if clusterMgr != nil && cfg.ClusterSyncEnabled {
-				clusterLimiter := smtp.NewClusterAuthRateLimiter(limiter, clusterMgr, serverLogger)
+				scopedCluster := clusterMgr.Scoped(serverCfg.Name)
+				clusterLimiter := smtp.NewClusterAuthRateLimiter(limiter, scopedCluster, serverLogger)
 				limiter.SetClusterLimiter(clusterLimiter)
 
-				// Register handler with cluster
-				clusterMgr.RegisterAuthRateLimitHandler(clusterLimiter.HandleClusterEvent)
+				// Register handler with cluster (per server)
+				scopedCluster.RegisterAuthRateLimitHandler(clusterLimiter.HandleClusterEvent)
 
 				serverLogger.Info("Auth rate limiter cluster sync enabled")
 			}
@@ -1362,16 +1378,30 @@ func applyEhloCompat(server *gosmtp.Server, serverCfg *config.ServerConfig) {
 	}
 }
 
-// runSMTPServerInstance runs a single SMTP server instance
-func runSMTPServerInstance(ctx context.Context, serverCfg *config.ServerConfig, be *smtp.Backend, tlsConfig *tls.Config, logger *slog.Logger, successCounter *atomic.Int32) {
+// newSMTPServer builds the go-smtp server for one server block, before its
+// logging, TLS and listener are set up. Kept as a separate function so the
+// config-to-server mapping is unit-testable.
+func newSMTPServer(be *smtp.Backend, serverCfg *config.ServerConfig) *gosmtp.Server {
 	server := gosmtp.NewServer(be)
 	server.Addr = serverCfg.ListenAddr
 	server.Domain = serverCfg.Hostname
-	server.ReadTimeout = time.Duration(serverCfg.TimeoutSeconds) * time.Second
-	server.WriteTimeout = time.Duration(serverCfg.TimeoutSeconds) * time.Second
+	// go-smtp arms the read deadline itself, so every bound on a session is
+	// handed to it: the command timeout and the message body's budgets here,
+	// the session deadline per connection in NewSession. The one exception,
+	// the wait for a BDAT transfer's first chunk, is bounded by the socket
+	// deadline readMessageData sets (pkg/smtp, "Session timeouts"). The bound
+	// on a socket without a session is the AcceptLimiter's
+	// (runSMTPServerInstance).
+	smtp.ApplyTimeouts(server, time.Duration(serverCfg.TimeoutSeconds)*time.Second)
 	server.MaxMessageBytes = int64(serverCfg.MaxMessageSize)
 	server.MaxRecipients = serverCfg.MaxRecipientsPerMessage
 	applyEhloCompat(server, serverCfg)
+	return server
+}
+
+// runSMTPServerInstance runs a single SMTP server instance
+func runSMTPServerInstance(ctx context.Context, serverCfg *config.ServerConfig, be *smtp.Backend, tlsConfig *tls.Config, logger *slog.Logger, successCounter *atomic.Int32) {
+	server := newSMTPServer(be, serverCfg)
 
 	// Enable debug logging if configured
 	if serverCfg.Debug {
@@ -1487,6 +1517,19 @@ func runSMTPServerInstance(ctx context.Context, serverCfg *config.ServerConfig, 
 		return
 	}
 	defer listener.Close()
+
+	// Bound open sockets at accept, before the client has said anything. The
+	// session-level limits only start at EHLO, so without this a peer that
+	// connects and never greets is not counted at all; a socket on which no
+	// session opens within smtp.PreSessionTimeout is closed. It sits directly
+	// on the TCP listener (below PROXY protocol and TLS) and keys on the TCP
+	// peer; with PROXY protocol that peer is the load balancer, so trusted
+	// proxies are exempt from the per-IP count and only bound by the total.
+	var acceptPerIPExempt []*net.IPNet
+	if serverCfg.ProxyProtocol {
+		acceptPerIPExempt = serverCfg.ProxyTrustedNets()
+	}
+	listener = smtp.NewAcceptLimiter(listener, serverCfg.Limits.MaxConnections, serverCfg.Limits.MaxConnectionsPerIP, acceptPerIPExempt, logger.With("server", serverCfg.Name))
 
 	// Wrap with PROXY protocol listener if enabled
 	if serverCfg.ProxyProtocol {

@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // LoginServer must support BOTH shapes of the LOGIN exchange. The initial-
