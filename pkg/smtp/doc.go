@@ -96,11 +96,17 @@
 //  2. Wait for active sessions to complete (ActiveSessionsWg)
 //  3. Close listeners
 //
-// Active sessions have a bounded lifetime (SessionDeadline, restarted on each
-// completed transaction) to prevent indefinite hangs during shutdown. A session
-// that stops making progress is dropped much sooner: the wait for the next
-// command is bounded by timeout_seconds and a stall inside the message body by
-// DataBlockTimeout.
+// Not every session ends on its own. One does if it goes quiet
+// (timeout_seconds, or DataBlockTimeout inside a message body), trickles a
+// body (DataPhaseBudget for DATA, the session deadline for a BDAT transfer),
+// or sends only commands that start no message body, those go-smtp answers
+// itself (NOOP) included (SessionDeadline, restarted by each delivered
+// message). A client that keeps delivering keeps its session, by design, and
+// so does one that starts message bodies that are refused or fail, one more
+// often than every DataPhaseBudget: each moves the session deadline that far
+// ahead (open: A8 in docs/security-audit-todo.md). A socket on which no
+// session opens is closed after PreSessionTimeout (AcceptLimiter). See
+// "Session timeouts" in server.go.
 //
 // # Thread Safety
 //
@@ -110,23 +116,38 @@
 //
 // # Example Usage
 //
+// cmd/mizu-server wires every server this way (newSMTPServer,
+// runSMTPServerInstance):
+//
 //	// Create backend
 //	backend := &smtp.Backend{
-//	    Config:         cfg,
+//	    ServerConfig:   serverCfg,
+//	    GlobalConfig:   cfg,
 //	    Logger:         logger,
 //	    HTTPClient:     httpClient,
 //	    DNSResolver:    dnsResolver,
 //	    // ... other fields
 //	}
 //
-//	// Create SMTP server
+//	// Create SMTP server. ApplyTimeouts is not optional: go-smtp arms the
+//	// read deadline itself, and without it a message body is bounded by the
+//	// command timeout alone.
 //	server := gosmtp.NewServer(backend)
-//	server.Addr = ":25"
 //	server.Domain = "mail.example.com"
 //	server.MaxMessageBytes = 10 * 1024 * 1024
+//	smtp.ApplyTimeouts(server, 5*time.Minute) // timeout_seconds
+//
+//	// Count sockets at accept, and close those on which no session opens
+//	// within PreSessionTimeout. The limiter wraps the TCP listener, below
+//	// any PROXY protocol or TLS listener.
+//	ln, err := net.Listen("tcp", ":25")
+//	if err != nil {
+//	    log.Fatal(err)
+//	}
+//	ln = smtp.NewAcceptLimiter(ln, maxConnections, maxConnectionsPerIP, nil, logger)
 //
 //	// Start server
-//	if err := server.ListenAndServe(); err != nil {
+//	if err := server.Serve(ln); err != nil {
 //	    log.Fatal(err)
 //	}
 //

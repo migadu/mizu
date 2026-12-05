@@ -192,7 +192,86 @@ Key packages:
      to open sockets at accept, before EHLO. Everything below only starts at
      EHLO (go-smtp calls `NewSession` from the greeting), so without it a peer
      that never greets is uncounted. Sits under PROXY protocol and TLS; trusted
-     proxies are exempt from the per-IP count
+     proxies are exempt from the per-IP count. A slot is given back only when
+     its socket closes (no reaper), so **counting is not bounding**: a socket
+     on which no session has opened is closed after `PreSessionTimeout` (10
+     min, no reply: the limiter is below TLS); after that the session deadline
+     (below) ends it, unless the client keeps delivering messages (each
+     restarts it, by design) or keeps starting message bodies that are refused
+     or fail (open, below). `NewSession` ends the pre-session bound through
+     `openSessionOn`, which finds the limiter's conn under `c.Conn()` through
+     `*tls.Conn.NetConn()` and `*proxyproto.Conn.Raw()` (go-smtp v1.0.3 has no
+     per-connection hook before the first greeting). **`openSessionOn` comes
+     after every refusal in `NewSession`** (rate limit, connection limit, rDNS,
+     reputation: each one a client can bring about), so a refused greeting
+     leaves the bound running, and before anything that uses the socket, so a
+     bound that fired while those checks waited on DNS opens no session (421,
+     logged at Info). Without a session go-smtp answers NOOP, VRFY and RSET
+     itself, a refused greeting opens none, and every command re-arms
+     `timeout_seconds`, so without the bound one host could hold every slot
+     forever. Tests:
+     `TestAudit_RefusedGreetingLeavesThePreSessionBoundRunning`,
+     `TestAudit_PreSessionBoundFiringDuringTheGreetingOpensNoSession`
+   - **Session timeouts: go-smtp v1.0.3 owns the read deadline**
+     ([pkg/smtp/server.go](pkg/smtp/server.go), "Session timeouts"). It re-arms
+     it before every read of the client's input, overwriting anything a session
+     callback set, so every bound on a session is handed to go-smtp:
+     `smtp.ApplyTimeouts` per server (`newSMTPServer` in
+     [cmd/mizu-server/main.go](cmd/mizu-server/main.go)),
+     `Conn.SetSessionDeadline` per connection; before a session opens, the
+     bound is the `AcceptLimiter`'s. **One exception: the wait for a BDAT
+     transfer's first chunk is bounded by `readMessageData`'s socket deadline,
+     not by go-smtp's arming** (below). Each wait for a command (also before
+     the greeting and for a TLS handshake): `timeout_seconds` (`ReadTimeout`).
+     Each wait inside a body, DATA or BDAT: `DataBlockTimeout`, 3 min
+     (`DataReadTimeout`), however short `timeout_seconds` is. A whole DATA body
+     from the 354, and each BDAT chunk: `DataPhaseBudget`, 10 min
+     (`DataTimeout`). The session: `SessionDeadline`, 30 min, restarted by each
+     delivered message, and moved to at least `DataPhaseBudget` ahead by each
+     DATA and the first chunk of each BDAT transfer, **delivered or not**
+     (`Data` calls `ensureSessionBudget` before it reads the body); go-smtp
+     checks it on every read and before every command, including NOOP and VRFY,
+     which it answers itself, and RSET, whose `Session.Reset` cannot refuse,
+     and it bounds a BDAT transfer as a whole. So it ends a client whose
+     commands start no message body (NOOP, VRFY, RSET, MAIL, RCPT), not one
+     that starts bodies which are refused or fail, one more often than every
+     `DataPhaseBudget`: only the MAIL/RCPT rate limits and
+     `max_connections_per_ip` bound that one (open, A8 in
+     docs/security-audit-todo.md; candidate fix: no second reservation without
+     a delivery in between; pinned by
+     `TestAudit_UndeliveredMessagesStillReserveTheDataBudget`). A socket
+     without a session: `PreSessionTimeout`. **Every change to
+     `Session.sessionDeadline` goes through `setSessionDeadlineLocked`**, which
+     mirrors it into go-smtp: `NewSession` (`startSessionDeadline`),
+     `extendSessionDeadline` after a delivery, `ensureSessionBudget` when
+     `Data` starts. For BDAT, go-smtp runs `Data` on its own goroutine and may
+     already be waiting for the first chunk with the old deadline, a wait it
+     does not re-arm until bytes arrive: **`readMessageData` must set the
+     socket's read deadline, to `DataBlockTimeout`** (`setCommandTimeout`'s
+     `SetDeadline`). That carries the reservation to the wait
+     (`TestAudit_DataGetsItsBudgetNearTheSessionDeadline/BDAT`), and its value
+     alone bounds the wait, which neither `DataPhaseBudget` nor the session
+     deadline reaches
+     (`TestAudit_StallBeforeTheFirstBDATChunkIsCutAtTheDataBlockTimeout`). The
+     reservation reaches a wait armed from the old deadline only if that
+     `SetDeadline` lands after go-smtp's (go-smtp reads the session deadline
+     under its lock and sets the socket's after unlocking) and before the old
+     deadline passes: two windows in go-smtp's arming, which only touch a BDAT
+     transfer started near the session deadline and give it a temporary 421. A
+     repeated greeting moves nothing; STARTTLS keeps go-smtp's deadline until
+     the greeting after it opens a session with its own (once per connection).
+     A DATA body that cannot be read to its end gets a 421 from
+     `readMessageData`, which go-smtp writes before it closes the connection
+     itself; a BDAT chunk that cannot be read gets go-smtp's own 421
+     (`handleBdat`), and go-smtp closes the connection after it too. Either
+     way **never close the socket in a session callback**: the reply would be
+     lost. `Data` sees that chunk's failure as `ErrDataReset` from its reader,
+     or, when go-smtp closed the connection before `readMessageData` set its
+     deadline (usually, for a client hanging up right after BDAT, though it
+     depends on goroutine scheduling), as a closed socket at
+     `setCommandTimeout`. Tests:
+     `pkg/smtp/session_timeouts_test.go`; the wiring:
+     `TestNewSMTPServerHandsGoSMTPTheTimeouts` (cmd/mizu-server)
    - Every per-IP limit here counts the exact peer address (`canonicalIP`; a
      4-in-6 address counts as its IPv4 address): accept limiter, both
      trackers, and the rate limiter's IP key. **Not the /64**, unlike the auth
@@ -1060,7 +1139,7 @@ deliveryCfg := serverCfg.Delivery
     imported as `github.com/migadu/go-smtp` and required by tag, with no
     `replace` (relay-specific behavior: no line-length limit during DATA,
     a repeated EHLO may keep its session (see Connection Tracking), STARTTLS
-    hardening). Pin a tag that
+    hardening; it owns the read deadline, see Session timeouts). Pin a tag that
     exists on the fork: a `replace` to a tag later deleted from GitHub
     builds only where proxy.golang.org still has it cached, and not at all
     with `GOPRIVATE=github.com/migadu/*`.

@@ -13,13 +13,18 @@ import (
 )
 
 // C3: a body read error (the client stalled past the block timeout, or the
-// upload ran into the session deadline) was returned raw. go-smtp maps any
-// non-SMTPError to a permanent "554 Error: transaction failed: <err>", so the
-// sending MTA bounced a message it should have retried, and the reply leaked
-// the socket error text. The connection also stayed open with the stream
-// position unknown: whatever body the client sent next would be read as SMTP
-// commands.
-func TestAudit_BodyReadErrorIsTemporaryAndClosesTheConnection(t *testing.T) {
+// upload ran into the session deadline) was returned raw. The go-smtp fork of
+// the time mapped any non-SMTPError to a permanent "554 Error: transaction
+// failed: <err>", so the sending MTA bounced a message it should have
+// retried, and the reply leaked the socket error text. The answer is a 421
+// without the socket error.
+//
+// The connection must not be reused (whatever body the client sends next
+// would be read as commands), but closing it is go-smtp's: v1.0.3 closes it
+// after writing the reply. The session closed the socket itself before
+// returning, so the 421 never reached the client (PR #29 review; on the wire:
+// TestAudit_TrickledBodyIsCutAtTheDataPhaseBudget).
+func TestAudit_BodyReadErrorIsTemporaryAndLeavesTheCloseToGoSMTP(t *testing.T) {
 	s := newAuthReplySession(t, "https://unused.invalid")
 	s.commandState = stateRcpt
 	server, client := net.Pipe()
@@ -41,8 +46,9 @@ func TestAudit_BodyReadErrorIsTemporaryAndClosesTheConnection(t *testing.T) {
 	if strings.Contains(se.Message, "10.0.0.1") || strings.Contains(se.Message, "read tcp") {
 		t.Errorf("reply leaks the socket error: %q", se.Message)
 	}
-	if _, werr := server.Write([]byte("x")); !errors.Is(werr, io.ErrClosedPipe) {
-		t.Errorf("connection still open after a body read error (write err = %v)", werr)
+	go func() { _, _ = io.Copy(io.Discard, client) }()
+	if _, werr := server.Write([]byte("x")); werr != nil {
+		t.Errorf("the session closed the connection, so go-smtp cannot send the reply (write err = %v)", werr)
 	}
 }
 

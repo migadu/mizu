@@ -61,19 +61,30 @@ type ServerConfig struct {
 	TLS ServerTLSConfig `toml:"tls"` // TLS configuration (if section present, TLS is enabled)
 
 	// === Timeouts ===
-	// TimeoutSeconds is how long the server waits for the next command from
-	// the client (and for a response write to drain). RFC 5321 §4.5.3.2.7
-	// sets the floor at 5 minutes, which is also Postfix's smtpd_timeout
-	// default; anything shorter disconnects legitimate clients that pause
-	// between commands — a desktop MUA doing a slow reverse-DNS lookup of its
-	// own LAN address before EHLO, a laggy mobile uplink, an on-access virus
-	// scanner. Such a client sees the connection drop right after the banner
-	// or mid-conversation and cannot distinguish it from a network fault.
+	// TimeoutSeconds is how long the server waits for each command from the
+	// client, including the first one after the banner and a TLS handshake
+	// (go-smtp's ReadTimeout), and for each reply to drain (WriteTimeout).
+	// RFC 5321 §4.5.3.2.7 sets the floor at 5 minutes, which is also Postfix's
+	// smtpd_timeout default; anything shorter disconnects legitimate clients
+	// that pause between commands — a desktop MUA doing a slow reverse-DNS
+	// lookup of its own LAN address before EHLO, a laggy mobile uplink, an
+	// on-access virus scanner. Such a client sees the connection drop right
+	// after the banner or mid-conversation and cannot distinguish it from a
+	// network fault. It does not apply inside a message body: each wait there
+	// is bounded by smtp.DataBlockTimeout and a whole DATA body by
+	// smtp.DataPhaseBudget.
 	//
 	// A short value buys almost no DoS protection: an attacker holding a slot
-	// only has to trickle one command per interval to stay under it, and total
-	// connection lifetime is bounded independently by smtp.SessionDeadline.
-	// Cap concurrency with limits.max_connections / max_connections_per_ip
+	// only has to send one command per interval to stay under it. A
+	// connection whose commands start no message body (NOOP, VRFY, RSET, MAIL,
+	// RCPT) is ended by smtp.PreSessionTimeout until a greeting opens a
+	// session, and after that by the session deadline (smtp.SessionDeadline,
+	// restarted by each delivered message). That deadline does not end one
+	// that starts message bodies which are refused or fail, one more often
+	// than every smtp.DataPhaseBudget: each moves it that far ahead, delivered
+	// or not. Only the rate limits at MAIL and RCPT and max_connections_per_ip
+	// bound such a client (open: A8 in docs/security-audit-todo.md). Cap
+	// concurrency with limits.max_connections / max_connections_per_ip
 	// instead.
 	TimeoutSeconds         int `toml:"timeout_seconds"`          // SMTP command timeout (overrides default)
 	ShutdownTimeoutSeconds int `toml:"shutdown_timeout_seconds"` // Graceful shutdown timeout (overrides default)

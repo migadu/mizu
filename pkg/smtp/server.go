@@ -33,48 +33,142 @@ import (
 	"github.com/migadu/go-smtp"
 )
 
-// Session timeouts, in the order they bind.
+// Session timeouts. go-smtp v1.0.3 arms the socket's read deadline itself
+// before every read of the client's input, overwriting whatever a session
+// callback left there. So once a session opens, go-smtp enforces every bound
+// on the client: ApplyTimeouts hands it the server-wide ones and NewSession
+// the session deadline (Conn.SetSessionDeadline). With one exception: the
+// wait for the first chunk of a BDAT transfer, which go-smtp arms as it
+// starts Data and does not re-arm until bytes arrive, is bounded by the
+// socket deadline readMessageData sets (DataBlockTimeout), not by go-smtp's
+// arming (see readMessageData). Until a session opens, the AcceptLimiter
+// enforces the pre-session bound. What bounds what:
 //
-// The wait for the next command belongs to go-smtp, not to this package:
-// Server.ReadTimeout (config timeout_seconds, RFC 5321 §4.5.3.2.7 requires at
-// least 5 minutes) is re-armed before every command read and therefore
-// overrides whatever deadline a session callback left on the socket. The
-// deadlines below are what remains ours: the DATA body, which go-smtp hands to
-// Session.Data without touching the deadline, and a backstop for deployments
-// that disable go-smtp's timeouts by setting timeout_seconds to 0.
-const (
-	// SessionDeadline caps time spent without completing a transaction, and is
-	// restarted by extendSessionDeadline whenever one completes — a sender
-	// working through a queue on one connection is judged on progress, not on
-	// total connection age. It bounds a client that drips valid commands
-	// forever; a client that simply goes quiet is cut off far sooner by the
-	// per-phase budgets below.
+//   - each wait for a command line, also before the first greeting and for a
+//     TLS handshake: timeout_seconds (ReadTimeout); each reply's write too
+//     (WriteTimeout);
+//   - each wait for more of a message body, DATA or BDAT: DataBlockTimeout
+//     (DataReadTimeout; for the first BDAT chunk, readMessageData's socket
+//     deadline), whatever timeout_seconds says;
+//   - a whole DATA body, from the 354 reply, and each BDAT chunk, from its
+//     command: DataPhaseBudget (DataTimeout);
+//   - the session: the session deadline, checked on every read and before
+//     every command, including NOOP and VRFY, which go-smtp answers itself,
+//     and RSET, whose Session.Reset cannot refuse; it also bounds a BDAT
+//     transfer as a whole. It is SessionDeadline from the greeting that opens
+//     the session, restarted by each delivered message, and moved to at least
+//     DataPhaseBudget ahead by each DATA and by the first chunk of each BDAT
+//     transfer, delivered or not (ensureSessionBudget);
+//   - a socket on which no session has opened: PreSessionTimeout, enforced by
+//     the AcceptLimiter.
+//
+// A wait ends at the earliest bound that applies to it. go-smtp answers an
+// expired wait or session with 421 4.4.2 and closes the connection; the
+// pre-session bound closes the socket without a reply. A client that holds
+// its connection without delivering anything is therefore ended:
+//
+//   - if it goes quiet, by timeout_seconds, or DataBlockTimeout inside a body;
+//   - if it trickles a body, by DataPhaseBudget (DATA) or the session deadline
+//     (a BDAT transfer);
+//   - if it only sends commands that start no message body (NOOP, VRFY, RSET,
+//     MAIL, RCPT, a greeting that is refused or repeated), by
+//     PreSessionTimeout until a session opens, and by the session deadline
+//     after;
+//   - not at all if it starts message bodies that are refused or fail, one
+//     more often than every DataPhaseBudget: each moves the session deadline
+//     that far ahead. Only the rate limits at MAIL and RCPT and
+//     max_connections_per_ip bound such a client (open: A8 in
+//     docs/security-audit-todo.md).
+//
+// They are variables so that tests can shrink them, before the server starts:
+// ApplyTimeouts and NewAcceptLimiter take copies, sessions read them as they
+// go.
+var (
+	// SessionDeadline is a session's time budget from the greeting that opens
+	// it. extendSessionDeadline restarts it whenever a message is delivered,
+	// so a sender working through a queue on one connection is judged on
+	// progress, not on total connection age; a repeated greeting does not
+	// restart it (greetAgain). It ends a client whose commands start no
+	// message body; a client that simply goes quiet is cut off far sooner, by
+	// timeout_seconds. It does not end one whose message bodies are refused
+	// or fail, if it starts one more often than every DataPhaseBudget: each
+	// moves the deadline that far ahead (see "Session timeouts" above).
+	// STARTTLS keeps the connection's deadline until the greeting after it
+	// opens a new session, which starts its own (STARTTLS is offered once per
+	// connection).
 	SessionDeadline = 30 * time.Minute
 
-	// DataPhaseBudget is what ensureSessionBudget reserves when DATA starts, so
-	// receiving the body and delivering it synchronously is never handed
-	// whatever scrap of the session budget happens to remain. RFC 5321
-	// §4.5.3.2.6 allows 10 minutes for the reply to the end of a DATA transfer
-	// precisely so this work can finish before the sender gives up. It is also
-	// the ceiling on the body read: the rolling deadline below may not push
-	// past the session deadline, or a client dripping one byte at a time could
-	// hold the phase open forever.
+	// DataPhaseBudget bounds a whole DATA body, from the 354 reply, and each
+	// BDAT chunk, from its command: a client sending one byte at a time never
+	// stalls long enough for DataBlockTimeout to end it. It is also what
+	// ensureSessionBudget reserves of the session deadline when Data starts:
+	// at every DATA, and at the first chunk of a BDAT transfer, which as a
+	// whole ends at that deadline. So a body started near the deadline is not
+	// handed whatever scrap of the session budget happens to remain for
+	// receiving it and delivering it synchronously. For DATA that holds
+	// because Data runs before any of the body is read. For BDAT, go-smtp may
+	// already be waiting for the first chunk with the old deadline, and only
+	// readMessageData's socket deadline carries the reservation to that wait,
+	// if it lands after go-smtp sets the wait's deadline and before the old one
+	// passes. The two windows this leaves are in go-smtp's arming, and only
+	// cost a BDAT transfer started near the session deadline a temporary
+	// failure (see readMessageData). Data makes the reservation whatever then
+	// becomes of the message, so a client that starts one more often than every
+	// DataPhaseBudget keeps its session even if none is delivered (open: A8 in
+	// docs/security-audit-todo.md). RFC 5321 §4.5.3.2.6 allows 10 minutes for
+	// the reply to the end of a DATA transfer precisely so this work can finish
+	// before the sender gives up. A message of the default 25 MiB
+	// max_message_size has to arrive at 0.35 Mbit/s or faster.
 	DataPhaseBudget = 10 * time.Minute
 
-	// DataBlockTimeout bounds how long the client may stall *within* the
-	// message body. It is re-armed on every chunk that arrives (see
-	// rollingDeadlineReader), per RFC 5321 §4.5.3.2.6, which specifies a
-	// per-block rather than a whole-transfer budget. A single deadline over
-	// the entire body would silently turn max_message_size into a minimum
-	// bandwidth requirement (25MB in 2 minutes ≈ 1.7 Mbit/s) and cut off
-	// mobile and other slow uplinks mid-message.
+	// DataBlockTimeout bounds each wait for more of a message body, however
+	// short timeout_seconds is: a mobile client pausing mid-body must not be
+	// held to the wait between commands. RFC 5321 §4.5.3.2 times each buffer
+	// of the data transfer rather than the whole of it (3 minutes per data
+	// block on the sender's side, §4.5.3.2.5), so a slow uplink is bounded by
+	// how long it stalls, not by how long the body takes.
 	DataBlockTimeout = 3 * time.Minute
 
-	// ProcessingTimeout is the socket deadline held while a command handler
-	// runs, and IdleTimeout the one left behind for the wait that follows.
-	// Both are normally superseded by go-smtp's own deadlines; they matter
-	// when those are disabled. Setting either is also where a session's
-	// remaining SessionDeadline budget is checked (see setCommandTimeout).
+	// PreSessionTimeout bounds how long a socket the AcceptLimiter counts may
+	// stay open before a session opens on it (NewSession, at the first
+	// greeting it accepts). Before that nothing else does: without a session
+	// go-smtp answers NOOP, VRFY and RSET itself, a greeting NewSession
+	// refuses opens none, and every command re-arms timeout_seconds, so a
+	// client sending them would hold its accept slot for good, and a host with
+	// max_connections such sockets would keep every other client out. RFC
+	// 5321 §4.5.3.2.7 has a server wait at least 5 minutes for the next
+	// command, and a client's first command is its greeting: twice that leaves
+	// a client the whole wait for its greeting even after a TLS handshake that
+	// took a whole command timeout of its own. A client that goes quiet is cut
+	// off sooner, by timeout_seconds; this does not follow timeout_seconds.
+	PreSessionTimeout = 10 * time.Minute
+)
+
+// ApplyTimeouts gives srv the timeouts this package's sessions are built
+// around (see "Session timeouts" above): commandTimeout (timeout_seconds) for
+// each wait for a command line and each reply's write, DataBlockTimeout for
+// each wait for more of a message body, DataPhaseBudget for a whole DATA body
+// and each BDAT chunk. Every listener's server must be configured with it:
+// without DataReadTimeout and DataTimeout, go-smtp bounds a body by the
+// command timeout alone, re-armed before every read. The session deadline is
+// set per connection, by NewSession.
+func ApplyTimeouts(srv *smtp.Server, commandTimeout time.Duration) {
+	srv.ReadTimeout = commandTimeout
+	srv.WriteTimeout = commandTimeout
+	srv.DataReadTimeout = DataBlockTimeout
+	srv.DataTimeout = DataPhaseBudget
+}
+
+const (
+	// ProcessingTimeout is the socket deadline a command handler sets while it
+	// runs, and IdleTimeout the one it leaves for the wait that follows
+	// (setCommandTimeout). go-smtp re-arms the read deadline before every
+	// read, so what is left of either is the write deadline, and only where
+	// go-smtp has none (timeout_seconds = 0). setCommandTimeout still sets the
+	// read deadline: readMessageData needs it (see there). Setting either is
+	// also where a callback checks the session deadline (ErrSessionTimeout):
+	// go-smtp checks it before every command, so this catches a handler that
+	// runs past it.
 	ProcessingTimeout = 30 * time.Second
 	IdleTimeout       = 1 * time.Minute
 )
@@ -662,14 +756,30 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 		tlsState = &state
 	}
 
+	// Capture the raw connection once, here, where no go-smtp lock is held.
+	// Session callbacks use it for deadlines instead of smtp.Conn.Conn().
+	netConn := c.Conn()
+
+	// The session opens here, after every refusal above: each leaves the
+	// accept limiter's bound on a socket without a session (PreSessionTimeout)
+	// running, and this ends it. The bound may have closed the socket while
+	// the checks above waited on DNS; then no session opens. This comes before
+	// anything that uses the socket, which would fail on it.
+	if !openSessionOn(netConn) {
+		be.Logger.Info("Connection closed before its session opened",
+			"server", be.ServerConfig.Name,
+			"remote_addr", remoteAddr)
+		return nil, &smtp.SMTPError{
+			Code:         421,
+			EnhancedCode: smtp.EnhancedCode{4, 4, 2},
+			Message:      "connection timed out before the session opened",
+		}
+	}
+
 	// The session context is cancelled on Logout; the session's time budget is
 	// tracked separately by sessionDeadline, which — unlike a context deadline —
 	// can be restarted as the session makes progress.
 	ctx, cancel := context.WithCancel(context.Background())
-
-	// Capture the raw connection once, here, where no go-smtp lock is held.
-	// Session callbacks use it for deadlines instead of smtp.Conn.Conn().
-	netConn := c.Conn()
 
 	// Set initial idle timeout
 	if err := netConn.SetDeadline(time.Now().Add(IdleTimeout)); err != nil {
@@ -718,7 +828,9 @@ func (be *Backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 		recipientValidator: be.RecipientValidator, // Recipient validator (nil if disabled)
 		spamChecker:        be.SpamChecker,        // Spam checker (nil if disabled)
 	}
-	session.sessionDeadline.Store(time.Now().Add(SessionDeadline).UnixNano())
+	// From here on go-smtp enforces the session deadline on every read and
+	// before every command (setSessionDeadlineLocked).
+	session.startSessionDeadline()
 
 	be.Logger.Info("Session created successfully",
 		"server", be.ServerConfig.Name,
@@ -847,16 +959,21 @@ type Session struct {
 	Logger         *slog.Logger           // Structured logger for this session
 	cancel         context.CancelFunc     // Cancel function to clean up resources
 
-	// sessionDeadline caps time spent without completing a transaction, as
-	// Unix nanoseconds (zero when unset, as in bare test sessions). Unlike a
-	// context deadline it moves: extendSessionDeadline restarts it on progress
-	// and ensureSessionBudget guarantees room for work about to start. Held
-	// atomically because BDAT runs Session.Data on its own goroutine while the
-	// connection goroutine keeps handling commands.
-	sessionDeadline atomic.Int64
-	sessionsWg      *sync.WaitGroup // WaitGroup to track active sessions for graceful shutdown
-	sessionCount    *atomic.Int64   // Pointer to active session counter for observability
-	logoutOnce      sync.Once       // Ensures Logout cleanup runs exactly once
+	// sessionDeadline is the session's deadline (SessionDeadline), as Unix
+	// nanoseconds (zero when unset, as in bare test sessions). Unlike a
+	// context deadline it moves: extendSessionDeadline restarts it when a
+	// message is delivered and ensureSessionBudget guarantees room for a
+	// message body about to be read, delivered or not. go-smtp
+	// holds the copy that is enforced on the client (Conn.SetSessionDeadline):
+	// every change goes through setSessionDeadlineLocked, under
+	// sessionDeadlineMu, so the two never part. Read atomically because BDAT
+	// runs Session.Data on its own goroutine while the connection goroutine
+	// keeps handling commands.
+	sessionDeadline   atomic.Int64
+	sessionDeadlineMu sync.Mutex
+	sessionsWg        *sync.WaitGroup // WaitGroup to track active sessions for graceful shutdown
+	sessionCount      *atomic.Int64   // Pointer to active session counter for observability
+	logoutOnce        sync.Once       // Ensures Logout cleanup runs exactly once
 
 	// Authentication (for submission servers)
 	isAuthenticated   bool             // Whether user has authenticated via SMTP AUTH
@@ -1147,6 +1264,9 @@ func (s *Session) updateTLSState() {
 // depending on that keeps every session callback safe to call any accessor.
 // The captured value stays current because go-smtp builds a fresh session
 // after STARTTLS swaps the underlying connection.
+//
+// It sets the read deadline as well as the write deadline: readMessageData
+// relies on the read deadline for the first BDAT chunk (see there).
 func (s *Session) setCommandTimeout(timeout time.Duration) error {
 	// Skip timeout if no connection (e.g., in tests)
 	if s.netConn == nil {
@@ -1177,34 +1297,59 @@ func (s *Session) sessionDeadlineTime() time.Time {
 	return time.Unix(0, nanos)
 }
 
+// startSessionDeadline gives the session a whole SessionDeadline from now.
+func (s *Session) startSessionDeadline() {
+	s.sessionDeadlineMu.Lock()
+	defer s.sessionDeadlineMu.Unlock()
+	s.setSessionDeadlineLocked(time.Now().Add(SessionDeadline))
+}
+
 // extendSessionDeadline restarts the session's progress budget. Called when a
-// transaction completes, so a sender delivering a queue of messages over one
-// connection is judged on progress rather than on total connection age.
+// message is delivered (finalizeSuccessfulDelivery), so a sender delivering a
+// queue of messages over one connection is judged on progress rather than on
+// total connection age.
 func (s *Session) extendSessionDeadline() {
+	s.sessionDeadlineMu.Lock()
+	defer s.sessionDeadlineMu.Unlock()
 	if s.sessionDeadline.Load() == 0 {
-		return
+		return // no budget to restart (bare test sessions)
 	}
-	s.sessionDeadline.Store(time.Now().Add(SessionDeadline).UnixNano())
+	s.setSessionDeadlineLocked(time.Now().Add(SessionDeadline))
 }
 
 // ensureSessionBudget guarantees at least d remains before the session
 // deadline. Without it, a transaction starting near the end of the budget would
 // be handed a truncated deadline — and a message rejected with 451 after the
 // backend had already accepted it is a duplicate on the next delivery attempt,
-// not a clean failure.
+// not a clean failure. Data calls it before reading the body, so it moves the
+// deadline whether the message is then delivered or not: a client starting
+// messages that are refused or fail keeps its session this way (open: A8 in
+// docs/security-audit-todo.md).
 func (s *Session) ensureSessionBudget(d time.Duration) {
-	for {
-		current := s.sessionDeadline.Load()
-		if current == 0 {
-			return
-		}
-		minimum := time.Now().Add(d).UnixNano()
-		if current >= minimum {
-			return
-		}
-		if s.sessionDeadline.CompareAndSwap(current, minimum) {
-			return
-		}
+	s.sessionDeadlineMu.Lock()
+	defer s.sessionDeadlineMu.Unlock()
+	current := s.sessionDeadline.Load()
+	if current == 0 {
+		return // no budget (bare test sessions)
+	}
+	if minimum := time.Now().Add(d); current < minimum.UnixNano() {
+		s.setSessionDeadlineLocked(minimum)
+	}
+}
+
+// setSessionDeadlineLocked moves the session deadline to t, here and in
+// go-smtp, which is where it binds the client: go-smtp checks it on every read
+// of the client's input and before every command, including NOOP and VRFY,
+// which it answers itself, and RSET, whose Session.Reset cannot refuse, and
+// caps every wait for a message body by it. The copy here is what the
+// callbacks check and derive their contexts from (setCommandTimeout,
+// commandContext). A change made in NewSession commits with the greeting:
+// go-smtp restores the connection's deadline if NewSession refuses it. The
+// caller holds sessionDeadlineMu.
+func (s *Session) setSessionDeadlineLocked(t time.Time) {
+	s.sessionDeadline.Store(t.UnixNano())
+	if s.conn != nil { // bare test sessions have no connection
+		s.conn.SetSessionDeadline(t)
 	}
 }
 
@@ -1710,8 +1855,10 @@ func (s *Session) Rcpt(ctx context.Context, to string, opts *smtp.RcptOptions) e
 // This is where we process the message headers and body, perform validation, and forward the email.
 func (s *Session) Data(ctx context.Context, r io.Reader) (err error) {
 	// Guarantee the full data budget before anything derives a context from the
-	// session deadline: reading the body and delivering it synchronously must
-	// not be cut short by however much of the session budget happens to remain.
+	// session deadline, and before this reads the body, whose waits go-smtp
+	// caps by that deadline (for the first BDAT chunk, see readMessageData):
+	// reading the body and delivering it synchronously must not be cut short
+	// by however much of the session budget happens to remain.
 	s.ensureSessionBudget(DataPhaseBudget)
 
 	// 1. Perform initial checks and read the message data from the client.
@@ -1761,8 +1908,41 @@ func (s *Session) Data(ctx context.Context, r io.Reader) (err error) {
 
 // readMessageData handles the initial checks and reads the email content from the client.
 func (s *Session) readMessageData(r io.Reader) (string, error) {
-	// Arm the first block's deadline (and check the session budget); the
-	// rolling reader below re-arms it as the body arrives.
+	// Check the session deadline, as every callback does, and set the socket's
+	// deadline to DataBlockTimeout from now: a BDAT transfer relies on that
+	// call and on that value. go-smtp runs Data for one on a goroutine of its
+	// own and reads the first chunk at once, so that read may already be
+	// waiting, with a deadline go-smtp armed from the session deadline as it
+	// stood before Data reserved DataPhaseBudget of it, and go-smtp does not
+	// re-arm it until bytes arrive. A socket deadline also applies to a read
+	// already waiting: setCommandTimeout's SetDeadline, read deadline included,
+	// gives that read the reservation, and its value is then all that bounds
+	// the read, not DataPhaseBudget or the session deadline. So it has to be
+	// DataBlockTimeout, as for every wait inside a body: a client that sends
+	// BDAT and nothing more keeps its session for as long as this value says,
+	// and one that pauses before its first chunk is cut off by it. go-smtp arms
+	// every later wait for the body itself, by DataBlockTimeout,
+	// DataPhaseBudget and the moved session deadline (ApplyTimeouts).
+	//
+	// That read gets the reservation only if this SetDeadline lands after
+	// go-smtp sets the read's deadline and before the old one passes. go-smtp
+	// arms a read in two steps (armReadDeadlineWithTimeout): it reads the
+	// session deadline under its lock and sets the socket's after unlocking. If
+	// the reservation and this SetDeadline both land between the two, go-smtp
+	// overwrites this one, and a first chunk arriving after the old session
+	// deadline gets 421 4.4.2. If the old session deadline passes before this
+	// SetDeadline lands, the read fails at it, and the client gets 421 4.4.2
+	// unless its chunk arrived first. Both windows are in go-smtp's arming.
+	// They only touch a BDAT transfer started near the session deadline (the
+	// first, less than DataBlockTimeout before it; the second, within moments
+	// of it), and the failure is temporary. A DATA body has no such wait: Data
+	// runs before any of it is read.
+	//
+	// When that read fails, go-smtp answers with its own 421 4.4.2 and closes
+	// the connection. If that happens before this call (usually, for a client
+	// that hangs up right after BDAT: the read fails without waiting, though
+	// which goroutine runs first is up to the scheduler), this call fails on
+	// the closed socket; otherwise Data sees ErrDataReset from r (below).
 	if err := s.setCommandTimeout(DataBlockTimeout); err != nil {
 		return "", err
 	}
@@ -1790,16 +1970,11 @@ func (s *Session) readMessageData(r io.Reader) (string, error) {
 	// own 552; either path yields a rejection. go-smtp discards any remaining
 	// DATA after this returns.
 	maxSize := int64(s.serverConfig.MaxMessageSize)
-	// Bound how long the client may stall mid-message rather than how long the
-	// whole body may take: every chunk that arrives pushes the deadline out by
-	// DataBlockTimeout, so a slow uplink can keep sending while a client that
-	// goes silent is still dropped. The session deadline, guaranteed a full
-	// DataPhaseBudget by Data, is the ceiling the extensions cannot push past.
-	reader := newRollingDeadlineReader(r, s.netConn, DataBlockTimeout, s.sessionDeadlineTime())
+	reader := r
 	// A non-positive limit means unlimited; only wrap with a bounded reader when
 	// a real limit is configured (otherwise LimitReader(r, 1) would truncate).
 	if maxSize > 0 {
-		reader = io.LimitReader(reader, maxSize+1)
+		reader = io.LimitReader(r, maxSize+1)
 	}
 	// The buffer is local to this message. It used to live on the session,
 	// where Reset kept its capacity: one large message stayed pinned for the
@@ -1808,23 +1983,27 @@ func (s *Session) readMessageData(r io.Reader) (string, error) {
 	n, err := io.Copy(&mailData, reader)
 	if err != nil {
 		// A deliberate reply from the underlying reader (552, message exceeds
-		// MaxMessageBytes) is returned as-is, and so is a BDAT transfer the
-		// client aborted with RSET: the connection is still in sync.
+		// MaxMessageBytes) is returned as-is, and so is ErrDataReset, a BDAT
+		// transfer go-smtp ended: for instance at an RSET, at a later chunk it
+		// refused, at a chunk it could not read (answered with its own 421
+		// 4.4.2, handleBdat, before it closes the connection), or at the end
+		// of the connection between chunks (QUIT, a hang-up, a timeout). In
+		// each of these go-smtp does not use this reply.
 		var smtpErr *smtp.SMTPError
 		if errors.As(err, &smtpErr) || errors.Is(err, smtp.ErrDataReset) {
 			s.Logger.Warn("Message data not accepted", "error", err)
 			return "", err
 		}
-		// Anything else is the transport failing mid-body: the client stalled
-		// past the block timeout, the session deadline passed, or the peer
-		// went away. That is temporary (go-smtp would turn a raw error into a
-		// permanent 554 carrying the socket error text), and the stream
-		// position is now unknown - whatever the client sends next is body,
-		// not commands - so the connection must not be reused.
-		s.Logger.Warn("Failed to read message data - closing connection", "error", err)
-		if s.netConn != nil {
-			_ = s.netConn.Close()
-		}
+		// Anything else is a DATA body that could not be read to its end: a
+		// wait for it ran out (DataBlockTimeout, DataPhaseBudget or the session
+		// deadline) or the peer went away. That is temporary, and the reply
+		// must not carry the socket error. The stream position is now unknown -
+		// whatever the client sends next is body, not commands - so the
+		// connection must not be reused: go-smtp v1.0.3 writes the reply and
+		// then closes it (for a body it could not read to its end it answers
+		// an error that is not an *smtp.SMTPError with its own 421 4.4.2, not
+		// a 554). Closing the socket here would lose the reply.
+		s.Logger.Warn("Failed to read message data - the connection will be closed", "error", err)
 		return "", &smtp.SMTPError{
 			Code:         421,
 			EnhancedCode: smtp.EnhancedCode{4, 4, 2},

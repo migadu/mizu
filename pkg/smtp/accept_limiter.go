@@ -9,7 +9,8 @@ import (
 )
 
 // AcceptLimiter is a net.Listener wrapper that bounds the number of open
-// sockets, in total and per peer IP, at the moment a connection is accepted.
+// sockets, in total and per peer IP, at the moment a connection is accepted,
+// and how long a socket may stay open before a session opens on it.
 //
 // It exists because every other limit in this package is applied in
 // Backend.NewSession, which go-smtp calls when the client sends EHLO/HELO. A
@@ -20,7 +21,21 @@ import (
 //
 // A slot is tied to the returned net.Conn and released exactly once, when that
 // connection is closed, so the count cannot drift from the number of sockets
-// actually open. There is deliberately no reaper.
+// actually open. There is deliberately no reaper: a slot is never given back
+// while its socket is open. What closes a socket kept busy with commands that
+// start no message body is a time bound: until a session opens on it,
+// PreSessionTimeout, enforced here (the socket is closed without a reply);
+// after that, the session deadline, which go-smtp enforces. That deadline
+// does not close the socket of a client that starts message bodies which are
+// refused or fail, one more often than every DataPhaseBudget, as each moves
+// it that far ahead: only the rate limits at MAIL and RCPT and
+// max_connections_per_ip bound such a client (open: A8 in
+// docs/security-audit-todo.md). NewSession reports the session through
+// openSessionOn once every check that may refuse the greeting has passed, so
+// a refused greeting leaves the bound running.
+// go-smtp v1.0.3 offers no hook of its own for this: nothing runs per
+// connection before the first greeting calls NewSession, and the session
+// deadline can only be set on a Conn that NewSession is given.
 //
 // It must wrap the raw TCP listener, underneath any PROXY-protocol or TLS
 // listener: it keys on the TCP peer address. With PROXY protocol that peer is
@@ -32,6 +47,7 @@ type AcceptLimiter struct {
 	maxTotal    int // 0 = unlimited
 	maxPerIP    int // 0 = unlimited
 	perIPExempt []*net.IPNet
+	preSession  time.Duration // PreSessionTimeout when the limiter was made; 0 = unbounded
 	logger      *slog.Logger
 
 	mu    sync.Mutex
@@ -40,16 +56,22 @@ type AcceptLimiter struct {
 
 	refused        atomic.Uint64
 	lastRefusalLog atomic.Int64 // unix seconds of the last refusal log line
+
+	closedBeforeSession atomic.Uint64
+	lastPreSessionLog   atomic.Int64 // unix seconds of the last pre-session close log line
 }
 
 // NewAcceptLimiter wraps l. maxTotal and maxPerIP of 0 disable the respective
-// limit. Peers inside perIPExempt are not subject to maxPerIP.
+// limit. Peers inside perIPExempt are not subject to maxPerIP. Every accepted
+// socket is closed if no session opens on it within PreSessionTimeout, as it
+// is set now.
 func NewAcceptLimiter(l net.Listener, maxTotal, maxPerIP int, perIPExempt []*net.IPNet, logger *slog.Logger) *AcceptLimiter {
 	return &AcceptLimiter{
 		Listener:    l,
 		maxTotal:    maxTotal,
 		maxPerIP:    maxPerIP,
 		perIPExempt: perIPExempt,
+		preSession:  PreSessionTimeout,
 		logger:      logger,
 		perIP:       make(map[string]int),
 	}
@@ -90,7 +112,13 @@ func (l *AcceptLimiter) Accept() (net.Conn, error) {
 			continue
 		}
 
-		return &limitedConn{Conn: c, limiter: l, ip: key, countedPerIP: countPerIP}, nil
+		lc := &limitedConn{Conn: c, limiter: l, ip: key, countedPerIP: countPerIP}
+		if l.preSession > 0 {
+			lc.mu.Lock()
+			lc.preSession = time.AfterFunc(l.preSession, lc.closeBeforeSession)
+			lc.mu.Unlock()
+		}
+		return lc, nil
 	}
 }
 
@@ -155,6 +183,27 @@ func (l *AcceptLimiter) Refused() uint64 {
 	return l.refused.Load()
 }
 
+// ClosedBeforeSession returns how many sockets have been closed because no
+// session opened on them within the pre-session bound.
+func (l *AcceptLimiter) ClosedBeforeSession() uint64 {
+	return l.closedBeforeSession.Load()
+}
+
+// noteClosedBeforeSession counts and logs a socket closed by the pre-session
+// bound, at most one line a second: a peer can open such sockets as fast as
+// it can connect.
+func (l *AcceptLimiter) noteClosedBeforeSession(ip string) {
+	closed := l.closedBeforeSession.Add(1)
+	if l.logger == nil {
+		return
+	}
+	now := time.Now().Unix()
+	if last := l.lastPreSessionLog.Load(); now != last && l.lastPreSessionLog.CompareAndSwap(last, now) {
+		l.logger.Info("Closing connection - no session opened on it within the pre-session timeout",
+			"remote_addr", ip, "pre_session_timeout", l.preSession, "closed_total", closed)
+	}
+}
+
 // acceptKey is the per-IP counting key for a peer address: the address itself
 // (canonicalIP), so a 4-in-6 peer shares its IPv4 budget. IPv6 is not pooled
 // by /64: large senders run many hosts inside one, and a per-/64 count closed
@@ -176,17 +225,93 @@ func peerIP(addr net.Addr) string {
 
 // limitedConn releases its AcceptLimiter slot when closed - once, however many
 // times Close is called (go-smtp and the TLS / PROXY wrappers above may each
-// close the connection).
+// close the connection). Until a session opens on it (openSession), its
+// pre-session timer may close it.
 type limitedConn struct {
 	net.Conn
 	limiter      *AcceptLimiter
 	ip           string
 	countedPerIP bool
 	once         sync.Once
+
+	mu          sync.Mutex
+	preSession  *time.Timer // pending pre-session bound; nil once it no longer applies
+	opened      bool        // a session opened on this socket
+	timedOut    bool        // the pre-session bound closed it
+	closeCalled bool
 }
 
 func (c *limitedConn) Close() error {
+	c.mu.Lock()
+	c.closeCalled = true
+	if c.preSession != nil {
+		c.preSession.Stop()
+		c.preSession = nil
+	}
+	c.mu.Unlock()
 	err := c.Conn.Close()
 	c.once.Do(func() { c.limiter.release(c.ip, c.countedPerIP) })
 	return err
+}
+
+// openSession records that a session opened on the socket, which ends the
+// pre-session bound for good: a later session on the same connection (after
+// STARTTLS) finds it opened. It reports false if the bound has already closed
+// the socket.
+func (c *limitedConn) openSession() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.timedOut {
+		return false
+	}
+	c.opened = true
+	if c.preSession != nil {
+		c.preSession.Stop()
+		c.preSession = nil
+	}
+	return true
+}
+
+// closeBeforeSession is the pre-session timer: it closes the socket unless a
+// session has opened on it or it is being closed already. It and openSession
+// decide under one lock, so a socket either gets a session or is closed by the
+// bound, never both.
+func (c *limitedConn) closeBeforeSession() {
+	c.mu.Lock()
+	if c.opened || c.closeCalled {
+		c.mu.Unlock()
+		return
+	}
+	c.timedOut = true
+	c.preSession = nil
+	c.mu.Unlock()
+	c.limiter.noteClosedBeforeSession(c.ip)
+	_ = c.Close()
+}
+
+// sessionOpener is the AcceptLimiter's connection, as openSessionOn finds it.
+type sessionOpener interface {
+	openSession() bool
+}
+
+// openSessionOn tells the AcceptLimiter's connection under conn that a session
+// opened on it, which ends its pre-session bound. It looks through the
+// wrappers the server puts above the limiter: TLS (*tls.Conn, NetConn) and
+// PROXY protocol (*proxyproto.Conn, Raw). A connection without a limiter under
+// it has no bound to end. It reports false only if the bound has already
+// closed the socket: no session can open on it then.
+func openSessionOn(conn net.Conn) bool {
+	for conn != nil {
+		switch c := conn.(type) {
+		case sessionOpener:
+			return c.openSession()
+		case interface{ NetConn() net.Conn }: // *tls.Conn
+			conn = c.NetConn()
+		case interface{ Raw() net.Conn }: // *proxyproto.Conn
+			conn = c.Raw()
+		default:
+			return true
+		}
+	}
+	return true
 }

@@ -1,7 +1,9 @@
 package smtp
 
 import (
+	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"testing"
 	"time"
@@ -15,11 +17,16 @@ import (
 
 func startLimitedListener(t *testing.T, maxTotal, maxPerIP int, exempt []*net.IPNet) (*AcceptLimiter, chan net.Conn) {
 	t.Helper()
+	return startLoggingLimitedListener(t, maxTotal, maxPerIP, exempt, nil)
+}
+
+func startLoggingLimitedListener(t *testing.T, maxTotal, maxPerIP int, exempt []*net.IPNet, logger *slog.Logger) (*AcceptLimiter, chan net.Conn) {
+	t.Helper()
 	raw, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	l := NewAcceptLimiter(raw, maxTotal, maxPerIP, exempt, nil)
+	l := NewAcceptLimiter(raw, maxTotal, maxPerIP, exempt, logger)
 	accepted := make(chan net.Conn, 64)
 	go func() {
 		for {
@@ -145,5 +152,102 @@ func TestAudit_AcceptLimiterExemptsTrustedProxiesFromPerIP(t *testing.T) {
 	}
 	for _, c := range conns {
 		c.Close()
+	}
+}
+
+// PR #29 review: the pre-session bound (PreSessionTimeout) and a session
+// opening on the socket decide under one lock. A session that opened first
+// keeps its socket however long it lasts, also through a second session on
+// the same connection (after STARTTLS); once the bound has closed the socket,
+// no session opens on it (NewSession refuses). A socket closed before the
+// bound is not counted as closed by it.
+func TestAudit_PreSessionBoundAndAnOpenedSessionExcludeEachOther(t *testing.T) {
+	accept := func(t *testing.T) (*AcceptLimiter, net.Conn, net.Conn) {
+		t.Helper()
+		setForTest(t, &PreSessionTimeout, 100*time.Millisecond)
+		l, accepted := startLimitedListener(t, 10, 0, nil)
+		client, err := net.Dial("tcp", l.Addr().String())
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+		server := waitAccepted(t, accepted)
+		t.Cleanup(func() { _ = server.Close() })
+		return l, client, server
+	}
+
+	t.Run("session first", func(t *testing.T) {
+		l, _, server := accept(t)
+		if !openSessionOn(server) {
+			t.Fatal("no session could open on a fresh socket")
+		}
+		time.Sleep(3 * PreSessionTimeout)
+		if total, _ := l.Counts(); total != 1 {
+			t.Errorf("open sockets = %d, want 1: the bound closed a socket after its session opened", total)
+		}
+		if !openSessionOn(server) {
+			t.Error("a second session on the connection (after STARTTLS) could not open")
+		}
+		if n := l.ClosedBeforeSession(); n != 0 {
+			t.Errorf("ClosedBeforeSession = %d, want 0", n)
+		}
+	})
+
+	t.Run("bound first", func(t *testing.T) {
+		l, client, server := accept(t)
+		waitFor(t, "the bound to close the socket", func() bool {
+			total, _ := l.Counts()
+			return total == 0
+		})
+		if openSessionOn(server) {
+			t.Error("a session opened on a socket the bound had closed")
+		}
+		_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var ne net.Error
+		if _, err := client.Read(make([]byte, 1)); err == nil || errors.As(err, &ne) && ne.Timeout() {
+			t.Errorf("the client's socket is still open (read: %v)", err)
+		}
+		if n := l.ClosedBeforeSession(); n != 1 {
+			t.Errorf("ClosedBeforeSession = %d, want 1", n)
+		}
+	})
+
+	t.Run("closed first", func(t *testing.T) {
+		l, _, server := accept(t)
+		_ = server.Close()
+		time.Sleep(3 * PreSessionTimeout)
+		if n := l.ClosedBeforeSession(); n != 0 {
+			t.Errorf("ClosedBeforeSession = %d, want 0: the socket was closed before the bound", n)
+		}
+		if total, _ := l.Counts(); total != 0 {
+			t.Errorf("open sockets = %d, want 0", total)
+		}
+	})
+}
+
+// PR #29 review: every socket the pre-session bound closes is counted
+// (ClosedBeforeSession) but logged at most once a second: a peer can open such
+// sockets as fast as it can connect.
+func TestAudit_PreSessionClosesAreLoggedAtMostOnceASecond(t *testing.T) {
+	setForTest(t, &PreSessionTimeout, 100*time.Millisecond)
+	logs := newHeldLog("")
+	l, accepted := startLoggingLimitedListener(t, 0, 0, nil, slog.New(logs))
+	const sockets = 10
+	for i := 0; i < sockets; i++ {
+		c, err := net.Dial("tcp", l.Addr().String())
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		waitAccepted(t, accepted)
+	}
+	const line = "Closing connection - no session opened on it within the pre-session timeout"
+	waitFor(t, "the bound to close every socket", func() bool { return l.ClosedBeforeSession() == sockets })
+	// A close is counted before it is logged.
+	waitFor(t, "a close to be logged", func() bool { return logs.count(line) > 0 })
+	// The closes come within a fraction of a second: one line, two if they
+	// span the turn of a second.
+	if n := logs.count(line); n > 2 {
+		t.Errorf("logged %d lines for %d closes, want 1 (2 across the turn of a second)", n, sockets)
 	}
 }

@@ -1378,16 +1378,30 @@ func applyEhloCompat(server *gosmtp.Server, serverCfg *config.ServerConfig) {
 	}
 }
 
-// runSMTPServerInstance runs a single SMTP server instance
-func runSMTPServerInstance(ctx context.Context, serverCfg *config.ServerConfig, be *smtp.Backend, tlsConfig *tls.Config, logger *slog.Logger, successCounter *atomic.Int32) {
+// newSMTPServer builds the go-smtp server for one server block, before its
+// logging, TLS and listener are set up. Kept as a separate function so the
+// config-to-server mapping is unit-testable.
+func newSMTPServer(be *smtp.Backend, serverCfg *config.ServerConfig) *gosmtp.Server {
 	server := gosmtp.NewServer(be)
 	server.Addr = serverCfg.ListenAddr
 	server.Domain = serverCfg.Hostname
-	server.ReadTimeout = time.Duration(serverCfg.TimeoutSeconds) * time.Second
-	server.WriteTimeout = time.Duration(serverCfg.TimeoutSeconds) * time.Second
+	// go-smtp arms the read deadline itself, so every bound on a session is
+	// handed to it: the command timeout and the message body's budgets here,
+	// the session deadline per connection in NewSession. The one exception,
+	// the wait for a BDAT transfer's first chunk, is bounded by the socket
+	// deadline readMessageData sets (pkg/smtp, "Session timeouts"). The bound
+	// on a socket without a session is the AcceptLimiter's
+	// (runSMTPServerInstance).
+	smtp.ApplyTimeouts(server, time.Duration(serverCfg.TimeoutSeconds)*time.Second)
 	server.MaxMessageBytes = int64(serverCfg.MaxMessageSize)
 	server.MaxRecipients = serverCfg.MaxRecipientsPerMessage
 	applyEhloCompat(server, serverCfg)
+	return server
+}
+
+// runSMTPServerInstance runs a single SMTP server instance
+func runSMTPServerInstance(ctx context.Context, serverCfg *config.ServerConfig, be *smtp.Backend, tlsConfig *tls.Config, logger *slog.Logger, successCounter *atomic.Int32) {
+	server := newSMTPServer(be, serverCfg)
 
 	// Enable debug logging if configured
 	if serverCfg.Debug {
@@ -1506,10 +1520,11 @@ func runSMTPServerInstance(ctx context.Context, serverCfg *config.ServerConfig, 
 
 	// Bound open sockets at accept, before the client has said anything. The
 	// session-level limits only start at EHLO, so without this a peer that
-	// connects and never greets is not counted at all. It sits directly on the
-	// TCP listener (below PROXY protocol and TLS) and keys on the TCP peer;
-	// with PROXY protocol that peer is the load balancer, so trusted proxies
-	// are exempt from the per-IP count and only bound by the total.
+	// connects and never greets is not counted at all; a socket on which no
+	// session opens within smtp.PreSessionTimeout is closed. It sits directly
+	// on the TCP listener (below PROXY protocol and TLS) and keys on the TCP
+	// peer; with PROXY protocol that peer is the load balancer, so trusted
+	// proxies are exempt from the per-IP count and only bound by the total.
 	var acceptPerIPExempt []*net.IPNet
 	if serverCfg.ProxyProtocol {
 		acceptPerIPExempt = serverCfg.ProxyTrustedNets()
