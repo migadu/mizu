@@ -81,10 +81,12 @@ Generate an example configuration file:
 
 Edit `config.toml` with your settings. A minimal configuration requires:
 
+Replace the example domains, bucket names, and endpoint URLs with your own. Set `DELIVERY_AUTH_TOKEN`, `AUTH_TOKEN`, `S3_ACCESS_KEY`, and `S3_SECRET_KEY` in the environment. The Let's Encrypt S3 client uses the AWS credential chain (for example, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, or an attached instance role).
+
 **Relay Server (Port 25 - MX):**
 ```toml
 [defaults]
-domain = "mail.example.com"
+hostname = "mail.example.com"
 
 [[server]]
 name = "mx-primary"
@@ -103,11 +105,20 @@ failure_threshold = 5
 timeout_seconds = 30
 
 [tls]
-email = "admin@example.com" # For Let's Encrypt
+enabled = true
+provider = "letsencrypt"
+
+[tls.letsencrypt]
+email = "postmaster@example.com"
+domains = ["mail.example.com"]
+storage_provider = "s3"
+
+[tls.letsencrypt.s3]
+bucket = "your-s3-bucket-for-certs"
 
 [storage]
 backend = "s3"  # or "filesystem" for single-node
-s3_bucket = "your-s3-bucket-for-certs-and-stats"
+s3_bucket = "your-s3-bucket-for-mizu-storage"
 s3_access_key = "${S3_ACCESS_KEY}"      # Use env var
 s3_secret_key = "${S3_SECRET_KEY}"  # Use env var
 ```
@@ -126,11 +137,14 @@ url = "https://auth.example.com/api/validate"
 auth_token = "${AUTH_TOKEN}"
 
 [server.tls]
+enabled = true
 mode = "implicit"  # Always-on TLS for port 465
 
 [server.delivery]
 url = "https://your-backend.example.com/email"
 auth_token = "${DELIVERY_AUTH_TOKEN}"
+max_retry_attempts = 3
+http_timeout_seconds = 30
 # Authenticated user passed as X-Auth-User header
 
 [[server.rate_limit.dimensions]]
@@ -138,6 +152,12 @@ name = "per_user_hourly"
 keys = ["AUTHENTICATED_USER"]
 limit = 100  # 100 emails per hour per user
 window_seconds = 3600
+
+[storage]
+backend = "s3"
+s3_bucket = "your-s3-bucket-for-mizu-storage"
+s3_access_key = "${S3_ACCESS_KEY}"      # Use env var
+s3_secret_key = "${S3_SECRET_KEY}"      # Use env var
 ```
 
 ### 3. Run Mizu
