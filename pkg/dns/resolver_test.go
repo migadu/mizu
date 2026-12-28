@@ -315,3 +315,53 @@ func TestResilientResolverRealDNSLookup(t *testing.T) {
 		})
 	}
 }
+
+// The resolver must report an outage of its servers as a temporary failure, the
+// same way net.Resolver does without a custom Dial.
+func TestResilientResolverDialFailureIsTemporary(t *testing.T) {
+	// A UDP socket that is never read from: every query runs into the deadline.
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer silent.Close()
+
+	tests := []struct {
+		name        string
+		server      string
+		network     string // forces the protocol of the dial, if set
+		wantTimeout bool
+	}{
+		{name: "connection refused", server: "127.0.0.1:1", network: "tcp"},
+		{name: "no answer before the deadline", server: silent.LocalAddr().String(), wantTimeout: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resolver, rr := NewResilientResolver([]string{tt.server}, time.Second, time.Minute)
+			if tt.network != "" {
+				resolver.Dial = func(ctx context.Context, _, address string) (net.Conn, error) {
+					return rr.dial(ctx, tt.network, address)
+				}
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			defer cancel()
+
+			_, err := resolver.LookupTXT(ctx, "example.com.")
+			var dnsErr *net.DNSError
+			if !errors.As(err, &dnsErr) {
+				t.Fatalf("expected a *net.DNSError, got %T: %v", err, err)
+			}
+			if !dnsErr.Temporary() {
+				t.Errorf("Temporary() = false, want true (%v)", err)
+			}
+			if dnsErr.Timeout() != tt.wantTimeout {
+				t.Errorf("Timeout() = %v, want %v (%v)", dnsErr.Timeout(), tt.wantTimeout, err)
+			}
+			if dnsErr.IsNotFound {
+				t.Errorf("IsNotFound = true for an unreachable server (%v)", err)
+			}
+		})
+	}
+}

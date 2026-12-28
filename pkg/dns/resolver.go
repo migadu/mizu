@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -116,8 +117,34 @@ func (r *ResilientResolver) dial(ctx context.Context, network, address string) (
 	}
 
 	// All servers failed
-	return nil, fmt.Errorf("all DNS servers failed, last error: %w", lastErr)
+	return nil, &dialError{err: lastErr}
 }
+
+// dialError reports that none of the configured DNS servers could be dialed.
+//
+// net.Resolver classifies the error returned by Dial with a type assertion to
+// net.Error, not with errors.As, so a plain wrapped error would reach callers as
+// a *net.DNSError with Timeout() and Temporary() both false. go-msgauth relies on
+// Temporary() to tell a temperror from a permerror.
+type dialError struct {
+	err error // error of the last server that was tried
+}
+
+func (e *dialError) Error() string {
+	return fmt.Sprintf("all DNS servers failed, last error: %v", e.err)
+}
+
+func (e *dialError) Unwrap() error { return e.err }
+
+// Timeout reports whether the last dial timed out.
+func (e *dialError) Timeout() bool {
+	var netErr net.Error
+	return errors.As(e.err, &netErr) && netErr.Timeout()
+}
+
+// Temporary is always true: an unreachable DNS server says nothing about the
+// name that was looked up.
+func (e *dialError) Temporary() bool { return true }
 
 // GetServers returns a copy of the current server list.
 func (r *ResilientResolver) GetServers() []string {
